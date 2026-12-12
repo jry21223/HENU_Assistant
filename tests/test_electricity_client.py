@@ -516,3 +516,37 @@ def test_bot_command_uses_operator_context(monkeypatch, tmp_path, caplog, status
     monkeypatch.delenv("HENU_ELECTRICITY_CONTEXT")
     monkeypatch.setattr("henu_plugin.service.ENV_FILE", tmp_path / "missing.env")
     assert "未配置" in HenuPluginService(tmp_path)._henu_cli({"command": "electricity 东苑26 638"})["msg"]
+
+
+def test_bot_reads_request_plugin_config_in_electricity_worker(monkeypatch, tmp_path):
+    import asyncio
+    from contextvars import ContextVar
+
+    from langbot_plugin.api.entities.builtin.provider.session import LauncherTypes, Session
+
+    from henu_plugin.cli import inspect_cli_command
+    from henu_plugin.service import HenuPluginService
+
+    config = ContextVar("config")
+    context_path = tmp_path / "persistent" / "electricity.json"
+    selected = []
+
+    def query_saved(path, address, **kwargs):
+        selected.append(path)
+        return [{"campus": "金明校区", "building": "东苑26号公寓", "floor": "6", "room": "638",
+                 "meter": "aircon", "quantity": "42.18", "unit": "度"}]
+
+    monkeypatch.delenv("HENU_ELECTRICITY_CONTEXT", raising=False)
+    monkeypatch.setattr("henu_plugin.service.ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setattr("henu_plugin.service.electricity_client.query_saved", query_saved)
+    service = HenuPluginService(tmp_path, get_plugin_config=config.get)
+    spec = inspect_cli_command("electricity 东苑26 638")
+    session = Session(launcher_type=LauncherTypes.PERSON, launcher_id="synthetic-install-config", sender_id="")
+
+    async def run():
+        config.set({"electricity_context_path": str(context_path)})
+        return await service.run_electricity_cli(spec, session, {})
+
+    result = asyncio.run(run())
+    assert result["success"] is True
+    assert selected == [context_path]

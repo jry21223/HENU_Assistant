@@ -4,7 +4,7 @@
 
 Langbot 插件形态。对外主要是统一 CLI 工具 `henu_cli`，并按 **QQ 发送者** 隔离账号数据。
 
-版本见 `manifest.yaml`（当前 **2.0.4**）。其它形态：[`main`](https://github.com/jry21223/HENU_Assistant) · [`mcp-server`](https://github.com/jry21223/HENU_Assistant/tree/mcp-server) · [`agent-skill`](https://github.com/jry21223/HENU_Assistant/tree/agent-skill)
+版本见 `manifest.yaml`。其它形态：[`main`](https://github.com/jry21223/HENU_Assistant) · [`mcp-server`](https://github.com/jry21223/HENU_Assistant/tree/mcp-server) · [`agent-skill`](https://github.com/jry21223/HENU_Assistant/tree/agent-skill)
 
 > **命令方言**：本插件使用空格风格 CLI（`schedule now`、`library seats`、`--student-id`）。  
 > Agent Skill / MCP 使用下划线子命令（`schedule_query`、`library_query`、`--student_id`）。**不要互相粘贴。**
@@ -17,12 +17,18 @@ Langbot 插件形态。对外主要是统一 CLI 工具 `henu_cli`，并按 **QQ
 
 前置：已部署可用的 [LangBot](https://docs.langbot.app)，并接好消息适配器（如 NapCat / OneBot）。本仓库**不是**独立 QQ 机器人。
 
-1. 打开 [Releases](https://github.com/jry21223/HENU_Assistant/releases)，下载与版本号一致的 `*.lbpkg`（由 `langbot-plugin` 分支 CI 构建）。  
+1. 在仓库的 Actions 里选中对应 `langbot-plugin` 提交，下载该次运行的 `*.lbpkg`。正式版本可从对应仓库的 Releases 下载。
 2. 在 LangBot 中安装该插件包（插件管理 / 本地导入，以你使用的 LangBot 版本文档为准）。  
 3. 为运行环境配置稳定的 **`HENU_MASTER_KEY`**（长随机串；容器重建、迁移必须沿用同一密钥，否则已有密码密文无法解密）。  
 4. 私聊机器人绑定账号（见下方「敏感命令」），再查询课表 / 图书馆等。
 
 官方插件开发与调试说明可参考：<https://docs.langbot.app/en/plugin/dev/tutor.html>
+
+查电额外需要一份运营者登录态，供该 Bot 的私聊用户共用。
+
+1. 将[导入的登录态 JSON](docs/electricity-readonly-verification.md#保存登录态并部署到服务器)放在插件运行时可访问的持久化目录。让运行插件的用户持有该文件，权限设为 `0600`，目录允许该用户加锁和续期回写。容器部署应挂载整个目录。
+2. 在 LangBot 的河大助手插件配置里填写「查电登录态文件路径」，使用插件运行时看到的绝对路径。已设置 `HENU_ELECTRICITY_CONTEXT` 的部署优先使用该环境变量。插件根目录 `.env` 也可用于本地调试。
+3. 私聊发送 `电费 <宿舍>`。升级时沿用同一持久化目录和插件配置。
 
 ### B. 开发者（本仓库调试 / 打包）
 
@@ -55,12 +61,12 @@ cp -n .env.example .env            # 已有 .env 时请勿覆盖
 
 ## CI 发布
 
-`.github/workflows/release-lbp.yaml`：对 `langbot-plugin` 的 tag 会安装依赖与 `lbp`、执行 `lbp build`，并把 `dist/*.lbpkg` 上传到 GitHub Release。
+推送 `langbot-plugin` 后，CI 测试并构建当前提交，安装包出现在该次运行的 Artifacts。推送与 `manifest.yaml` 版本匹配的 `v*` tag 时，安装包另发到 GitHub Release。
 
 ```bash
-# tag 必须与 manifest.yaml 的 version 一致
-git tag v2.0.4
-git push origin v2.0.4
+# 将下方版本换成 manifest.yaml 中的版本
+git tag v2.0.6
+git push origin v2.0.6
 ```
 
 ---
