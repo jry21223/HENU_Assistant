@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -60,6 +61,21 @@ class RainEntry:
         return current if current and current.expires > time.monotonic() else None
 
     async def handle(self, ctx, text):
+        from henu_plugin.quiz_answers import numbered_line_count
+        if count := numbered_line_count(text):
+            getter = getattr(ctx, 'get_bot_uuid', None)
+            owner = scope(str(await getter() or ''), ctx.event) if callable(getter) else None
+            state = self.selections.get(owner)
+            if not (state and state.detail) and count < 2:
+                return False
+            if getattr(ctx, 'is_prevent_postorder', False):
+                return True
+            ctx.prevent_default()
+            ctx.prevent_postorder()
+            if not owner or owner[1] != 'person' or not state or not state.detail:
+                await self.tell(ctx, Card('雨课堂', '尚未选定测验', ('请在本人私聊发送“测评列表”，选择正在作答的测验后再发答案。',)))
+                return True
+            return await self.launch(ctx, owner, 'answers', text, expected=(state.version, state.generation))
         text = text.strip().rstrip('。！？!?')
         text = re.sub(r'^(?:请|帮我|我想)\s*(?=(?:开始考试|开始测验|查看雨课堂|看看雨课堂))', '', text)
         if text in {'查看雨课堂', '看看雨课堂'}:
@@ -112,7 +128,7 @@ class RainEntry:
             return True
         return await self.launch(ctx, owner, operation, value)
 
-    async def launch(self, ctx, owner, operation, value=''):
+    async def launch(self, ctx, owner, operation, value='', *, expected=None):
         key = (*owner, ctx.query_id)
         if key in self.tasks:
             return True
@@ -126,6 +142,9 @@ class RainEntry:
         previous = None
         async with locks.setdefault(storage_owner, asyncio.Lock()):
             state = self.valid(owner)
+            if expected is not None and (state is None or (state.version, state.generation) != expected):
+                await self.tell(ctx, Card('雨课堂', '选择已过期或更新', ('请重新选择测验并核对答案。',)))
+                return True
             if operation in {'home', 'browse', 'search', 'page'}:
                 old = state
                 state = Selection(secrets.token_urlsafe(12), time.monotonic() + 300)
@@ -138,7 +157,7 @@ class RainEntry:
                 self.selections.move_to_end(owner)
                 while len(self.selections) > 128:
                     self.selections.popitem(last=False)
-            elif state and operation in {'select', 'refresh', 'preview'}:
+            elif state and operation in {'answers', 'select', 'refresh', 'preview'}:
                 previous = deepcopy(state.detail)
                 state.generation += 1
                 state.preview_command = ''
@@ -216,7 +235,7 @@ class RainEntry:
                     specs.append(('下一页测评', {'kind': 'rain_page', 'version': state.version, 'direction': 1}))
                 specs.append(('查看历史', {'kind': 'rain_page', 'version': state.version, 'direction': 0}))
                 await self.tell(ctx, result_card(result, 'yuketang_browse'), specs)
-            elif operation in {'select', 'refresh', 'preview'}:
+            elif operation in {'answers', 'select', 'refresh', 'preview'}:
                 if operation == 'select':
                     if not isinstance(value, int):
                         await self.tell(ctx, Card('选择测评', '有多个候选',
@@ -244,6 +263,21 @@ class RainEntry:
                     return
                 row = detail['activity']
                 state.detail = detail
+                if operation == 'answers':
+                    old = previous['activity']
+                    if (self.target(old) != self.target(row) or row.get('assessment_type') != 'quiz'
+                            or not row.get('can_continue') or not row.get('paper_revision')
+                            or old.get('metadata_revision') != row.get('metadata_revision')
+                            or old.get('paper_revision', row['paper_revision']) != row['paper_revision']):
+                        state.detail = None
+                        await self.tell(ctx, Card('雨课堂', '请重新核对测验', ('题面已变化或测验不在作答中，未保存。请重新选择测验。',)))
+                        return
+                    command = shlex.join(['yuketang', 'quiz', 'save', '--course', row['classroom_label'],
+                        '--classroom-id', row['classroom_id'], '--quiz-id', row['assessment_id'],
+                        '--revision', row['paper_revision'], '--answers-json',
+                        json.dumps({'numbered_lines': value}, ensure_ascii=False)])
+                    await self.show_write_preview(ctx, owner, state, generation, row, command)
+                    return
                 if operation == 'preview' and previous:
                     fields = ('classroom_id', 'assessment_type', 'assessment_id', 'title',
                               'deadline_china', 'question_count', 'limit_seconds', 'status')
@@ -254,18 +288,7 @@ class RainEntry:
                         return
                     command = detail.get('start_command')
                     if command and row.get('assessment_type') == 'quiz' and row.get('can_start'):
-                        token = active_selection.set({'owner': list(owner), 'version': state.version,
-                            'generation': generation, 'target': self.target(row)})
-                        try:
-                            result = await self.call(ctx, command)
-                        finally:
-                            active_selection.reset(token)
-                        if not self.current(owner, state, generation):
-                            return
-                        result['activity'] = row
-                        await self.confirmation_card(ctx, result)
-                        if result.get('confirmation_required') and self.current(owner, state, generation):
-                            state.preview_command = result.get('canonical_command', '')
+                        await self.show_write_preview(ctx, owner, state, generation, row, command)
                         return
                 await self.detail_card(ctx, state)
             elif operation == 'command':
@@ -277,6 +300,20 @@ class RainEntry:
             print('[henu.rain_entry] ' + type(exc).__name__, flush=True)
             await self.tell(ctx, Card('雨课堂', '本次未完成',
                 ('查询或确认结果未能核实，请重新查询；没有自动重试任何答题或交卷操作。',)))
+
+    async def show_write_preview(self, ctx, owner, state, generation, row, command):
+        token = active_selection.set({'owner': list(owner), 'version': state.version,
+            'generation': generation, 'target': self.target(row)})
+        try:
+            result = await self.call(ctx, command)
+        finally:
+            active_selection.reset(token)
+        if not self.current(owner, state, generation):
+            return
+        result['activity'] = row
+        await self.confirmation_card(ctx, result)
+        if result.get('confirmation_required') and self.current(owner, state, generation):
+            state.preview_command = result.get('canonical_command', '')
 
     def current(self, owner, state, generation):
         return (self.valid(owner) is state and state.generation == generation)
