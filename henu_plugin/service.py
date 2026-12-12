@@ -153,9 +153,9 @@ def _clean_session_id(value: Any) -> str:
     return "" if text in {"", "0", "None", "none"} else text
 
 
-def _electricity_context_path() -> Path | None:
+def _electricity_context_path(configured_path: str = "") -> Path | None:
     """运营者导入的云缴费上下文；相对路径以插件根目录为准。"""
-    value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "")
+    value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "").strip() or configured_path
     if not value:
         with contextlib.suppress(FileNotFoundError):
             for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
@@ -166,8 +166,9 @@ def _electricity_context_path() -> Path | None:
 
 
 class HenuPluginService:
-    def __init__(self, base_dir: Path):
+    def __init__(self, base_dir: Path, *, get_plugin_config: Callable[[], dict[str, Any]] | None = None):
         self.base_dir = base_dir
+        self._get_plugin_config = get_plugin_config
         # Storage is managed via LangBot Storage API
         # User paths are set via set_current_user_paths() before tool execution
 
@@ -1018,7 +1019,8 @@ class HenuPluginService:
         deadline = time.monotonic() + _ELECTRICITY_QUERY_SECONDS
         try:
             future = _ELECTRICITY_WORKER.submit(
-                self._electricity_query, spec.params, deadline=deadline, openid=identity.qq, address=address,
+                contextvars.copy_context().run, self._electricity_query, spec.params,
+                deadline=deadline, openid=identity.qq, address=address,
             )
         except RuntimeError:
             _ELECTRICITY_SLOT.release()
@@ -1035,9 +1037,10 @@ class HenuPluginService:
 
     def _electricity_query(self, params: dict[str, Any], *, deadline: float | None = None,
                            openid: str = "", address: electricity_client.MeterAddress | None = None) -> dict[str, Any]:
-        path = _electricity_context_path()
+        config = self._get_plugin_config() if self._get_plugin_config is not None else {}
+        path = _electricity_context_path(_text(config.get("electricity_context_path")))
         if path is None:
-            return {"success": False, "msg": "电费查询未配置，需要管理员设置 HENU_ELECTRICITY_CONTEXT。"}
+            return {"success": False, "msg": "电费查询未配置，请管理员填写插件的「查电登录态文件路径」或设置 HENU_ELECTRICITY_CONTEXT。"}
         openid = openid or self._current_openid()
         if openid and _ELECTRICITY_COOLDOWN.get(openid):
             return {"success": False, "msg": "查询太快，请 10 秒后再试。"}

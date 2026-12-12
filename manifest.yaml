@@ -4,7 +4,7 @@ metadata:
   author: jry21223
   name: henu_assistant
   repository: "https://github.com/jry21223/HENU_Assistant"
-  version: 2.0.5
+  version: 2.0.6
   description:
     en_US: "Henan University assistant for Langbot with per-QQ isolation, fresh request time context, fail-closed storage, and confirmed external writes."
     zh_Hans: "河南大学校园助手 Langbot 插件版：按 QQ 隔离数据、每请求刷新时间上下文、Storage 故障闭锁、外部写操作二次确认。"
@@ -13,7 +13,17 @@ metadata:
     zh_Hans: 河大校园助手
   icon: assets/01BA54CCD777C196C1826E2478DC03DB.jpg
 spec:
-  config: []
+  config:
+    - name: electricity_context_path
+      type: string
+      label:
+        en_US: Electricity session file
+        zh_Hans: 查电登录态文件路径
+      description:
+        en_US: Absolute path to the private JSON file as seen by the plugin runtime.
+        zh_Hans: 插件运行时可读写的私有 JSON 文件绝对路径。
+      default: ""
+      required: false
   components:
     EventListener:
       fromDirs:
