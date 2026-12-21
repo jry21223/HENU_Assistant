@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import re
+import threading
 import time
 from http.cookies import SimpleCookie
 from typing import Any
@@ -18,6 +19,32 @@ import requests
 
 from henu_plugin.yuketang_catalog import CatalogError, RainCatalog
 from henu_plugin.yuketang_config import VALID_DOMAINS
+
+_ORIG_GET = requests.get
+_ORIG_POST = requests.post
+_THREAD_LOCAL = threading.local()
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_POS_INT_RE = re.compile(r"[1-9][0-9]*")
+
+
+def _pooled_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is _ORIG_GET:
+        return _pooled_session().get(url, **kwargs)
+    return requests.get(url, **kwargs)
+
+
+def _http_post(url: str, **kwargs: Any) -> requests.Response:
+    if requests.post is _ORIG_POST:
+        return _pooled_session().post(url, **kwargs)
+    return requests.post(url, **kwargs)
 
 QUIZ_WRITE_AUTH: contextvars.ContextVar[tuple[str, str, str, str] | None] = contextvars.ContextVar(
     "quiz_write_authorization", default=None)
@@ -72,8 +99,8 @@ class RainQuiz:
             raise QuizError('rain_selection_changed', '列表或开始预览已更新、过期或未成功展示，请重新选择测评。')
         self.attempted = True
         try:
-            response = requests.post(f"https://{self.domain}/v2/api/web/quiz/{route}", json=payload,
-                                     headers=self.headers, timeout=15, allow_redirects=False)
+            response = _http_post(f"https://{self.domain}/v2/api/web/quiz/{route}", json=payload,
+                                  headers=self.headers, timeout=15, allow_redirects=False)
             result = response.json()
         except (requests.RequestException, ValueError):
             raise QuizError("quiz_write_unknown", "测验写入结果未确认；请只读核对，不要重复写入。", attempted=True) from None
@@ -84,9 +111,9 @@ class RainQuiz:
     def _get(self, route: str) -> Any:
         path = "/userinfo" if route == "userinfo" else "/quiz/" + route
         try:
-            response = requests.get(f"https://{self.domain}/v2/api/web{path}",
-                                    params=None if route == "userinfo" else self.params,
-                                    headers=self.headers, timeout=10, allow_redirects=False)
+            response = _http_get(f"https://{self.domain}/v2/api/web{path}",
+                                 params=None if route == "userinfo" else self.params,
+                                 headers=self.headers, timeout=10, allow_redirects=False)
             payload = response.json()
         except (requests.RequestException, ValueError):
             raise QuizError("quiz_query_failed", "测验只读查询失败，请核对登录状态后重试。") from None
@@ -104,7 +131,7 @@ class RainQuiz:
     def _question(slide: dict[str, Any], number: int) -> dict[str, Any]:
         problem = slide["Problem"]
         identifier = str(problem.get("ProblemID", ""))
-        if not re.fullmatch(r"[1-9][0-9]*", identifier) or not isinstance(problem.get("Type"), str):
+        if not _POS_INT_RE.fullmatch(identifier) or not isinstance(problem.get("Type"), str):
             raise QuizError("quiz_response_invalid", "测验题目编号或类型无效。")
         shapes = slide.get("Shapes", [])
         if not isinstance(shapes, list) or any(not isinstance(shape, dict) for shape in shapes):
@@ -174,11 +201,11 @@ class RainQuiz:
         quiz['deadline_china'], quiz['expired'] = None, False
         if type(deadline) in {int, float} and math.isfinite(deadline) and deadline > 0:
             try:
-                deadline_at = datetime.fromtimestamp(deadline / 1000 if deadline > 1e12 else deadline, ZoneInfo('Asia/Shanghai'))
+                deadline_at = datetime.fromtimestamp(deadline / 1000 if deadline > 1e12 else deadline, _SHANGHAI_TZ)
             except (ValueError, OverflowError, OSError):
                 raise QuizError('quiz_response_invalid', '测验截止时间格式无效，请重新查询。') from None
             quiz['deadline_china'] = deadline_at.isoformat()
-            quiz['expired'] = deadline_at <= datetime.now(ZoneInfo('Asia/Shanghai'))
+            quiz['expired'] = deadline_at <= datetime.now(_SHANGHAI_TZ)
         questions, cache = [], {}
         if status == 1:
             shapes = self._get("shapes")
@@ -370,8 +397,10 @@ class RainQuiz:
             raise QuizError("quiz_response_invalid", "官方逐题成绩或错题列表无效。")
         questions = [slide for slide in slides if isinstance(slide.get("Problem"), dict)]
         ids = [str(slide["Problem"].get("ProblemID")) for slide in questions]
+        wrong_set = set(map(str, wrong))
+        unfinished_set = set(map(str, unfinished))
         if (len(set(ids)) != state.quiz["question_count"] or len(ids) != state.quiz["question_count"]
-                or (set(map(str, wrong)) | set(map(str, unfinished))) - set(ids)):
+                or (wrong_set | unfinished_set) - set(ids)):
             raise QuizError("quiz_response_invalid", "逐题成绩包含重复或无法关联的题目。")
         if index is not None and not 1 <= index <= len(questions):
             raise QuizError("quiz_question_not_found", "成绩题号超出测验范围。")
@@ -388,8 +417,8 @@ class RainQuiz:
                 raise QuizError("quiz_response_invalid", "官方逐题分数格式无效。")
             pending |= earned < 0
             rows.append({"number": n, "problem_id": ids[n - 1], "score": earned, "max_score": maximum,
-                         "incorrect": ids[n - 1] in set(map(str, wrong)),
-                         "unfinished": ids[n - 1] in set(map(str, unfinished))})
+                         "incorrect": ids[n - 1] in wrong_set,
+                         "unfinished": ids[n - 1] in unfinished_set})
         if not pending and (not math.isclose(sum(row["score"] for row in rows), score)
                             or not math.isclose(sum(row["max_score"] for row in rows), total)):
             raise QuizError("quiz_grade_unverified", "官方总分与逐题分数暂不一致，不能确认成绩。")

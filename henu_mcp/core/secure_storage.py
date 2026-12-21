@@ -13,10 +13,12 @@ import json
 import os
 import platform
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 _fernet = None
+_FERNET_CACHE: dict[tuple[str, str], Any] = {}
 _V2_PREFIX = "enc:v2:"
 _LEGACY_PREFIX = "enc:"
 _MASTER_KEY_ENV = "HENU_MASTER_KEY"
@@ -39,6 +41,7 @@ def _get_fernet():
     return _fernet
 
 
+@lru_cache(maxsize=1)
 def _stable_machine_fingerprint() -> str:
     components = [
         platform.node(),
@@ -50,6 +53,7 @@ def _stable_machine_fingerprint() -> str:
     return hashlib.sha256("|".join(components).encode("utf-8")).hexdigest()
 
 
+@lru_cache(maxsize=1)
 def _legacy_machine_fingerprint() -> str:
     # Exact legacy material, retained only for decrypting existing enc: values.
     components = [
@@ -85,11 +89,24 @@ def _legacy_derive_key() -> bytes:
     )
 
 
+def _fernet_for(material: str, version: str):
+    cache_key = (material, version)
+    cached = _FERNET_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    Fernet = _get_fernet()
+    key = _legacy_derive_key() if version == "legacy" else _derive_key(material, version=version)
+    instance = Fernet(key)
+    if len(_FERNET_CACHE) >= 16:
+        _FERNET_CACHE.pop(next(iter(_FERNET_CACHE)), None)
+    _FERNET_CACHE[cache_key] = instance
+    return instance
+
+
 def encrypt_value(plaintext: str) -> str:
     if not plaintext:
         return ""
-    Fernet = _get_fernet()
-    token = Fernet(_derive_key()).encrypt(str(plaintext).encode("utf-8"))
+    token = _fernet_for(_master_material(), "v2").encrypt(str(plaintext).encode("utf-8"))
     return _V2_PREFIX + token.decode("utf-8")
 
 
@@ -108,7 +125,7 @@ def decrypt_value(encrypted: str) -> str:
     if text.startswith(_V2_PREFIX):
         token = text[len(_V2_PREFIX) :]
         try:
-            return _decrypt_with_key(token, _derive_key())
+            return _fernet_for(_master_material(), "v2").decrypt(token.encode("utf-8")).decode("utf-8")
         except Exception as exc:
             raise CredentialDecryptionError(
                 "账号密码无法解密；请检查 HENU_MASTER_KEY 是否与加密时一致。"
@@ -116,9 +133,12 @@ def decrypt_value(encrypted: str) -> str:
 
     token = text[len(_LEGACY_PREFIX) :]
     errors: list[Exception] = []
-    for key in (_legacy_derive_key(), _derive_key()):
+    for instance in (
+        _fernet_for("", "legacy"),
+        _fernet_for(_master_material(), "v2"),
+    ):
         try:
-            return _decrypt_with_key(token, key)
+            return instance.decrypt(token.encode("utf-8")).decode("utf-8")
         except Exception as exc:
             errors.append(exc)
     raise CredentialDecryptionError(

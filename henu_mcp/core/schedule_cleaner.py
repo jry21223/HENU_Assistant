@@ -6,8 +6,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from lxml import html
-
 # Windows 时区支持
 try:
     from zoneinfo import ZoneInfo
@@ -276,6 +274,8 @@ def _parse_schedule_list_doc(doc: html.HtmlElement) -> dict[str, Any]:
 
 
 def parse_schedule_grid_html(html_text: str) -> dict[str, Any]:
+    from lxml import html
+
     doc = html.fromstring(html_text)
     if doc.xpath("//table[@id='mytable']"):
         return _parse_schedule_grid_doc(doc)

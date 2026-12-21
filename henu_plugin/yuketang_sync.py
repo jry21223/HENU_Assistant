@@ -13,7 +13,7 @@ async def sync_after_commit(plugin, storage_key: str, result) -> None:
     openid = result.pop('_yuketang_openid', storage_key)
     logout_required = result.pop('_yuketang_logout_required', False)
     logout_uncertain = result.pop('_yuketang_logout_uncertain', False)
-    adapter = PluginStorageAdapter(plugin, storage_key)
+    adapter = PluginStorageAdapter(plugin, storage_key, keys=("yuketang_config",))
     status = 'pending'
     try:
         # Re-load the committed snapshot under the per-user lock. Concurrent

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections import OrderedDict
 import re
 from typing import Any
 
@@ -8,12 +10,16 @@ from langbot_plugin.api.entities.builtin.provider import message as provider_mes
 from langbot_plugin.api.entities.builtin.provider import session as provider_session
 
 from campus_core.electricity_meter import MeterLookupError, parse_meter_text
-from components.event_listener.identity_capture import IdentityCaptureListener
+from components.event_listener.identity_capture import IdentityCaptureListener, _resolve_storage_key
 from henu_plugin.account_login import AccountLoginCoordinator
+from henu_plugin.cache import ACCOUNT_CONTEXT_CACHE
 from henu_plugin.cli import inspect_cli_command
+from henu_plugin.hardened_service import HardenedHenuPluginService
 from henu_plugin.qq_navigation import handle_navigation, handle_menu_query
 from henu_plugin.confirmation_shortcut import ConfirmationShortcut
 from henu_plugin.kit_binding import KitBindingCoordinator
+from henu_plugin.service import set_current_user_paths
+from henu_plugin.storage_adapter import PluginStorageAdapter
 from henu_plugin.qq_cards import (
     PRIVATE_NOTICE,
     card_chain,
@@ -61,6 +67,17 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
         self._confirmation_shortcut = ConfirmationShortcut(self)
         self._kit_binding = KitBindingCoordinator(self)
         self._account_login = AccountLoginCoordinator(self)
+        self._prechecked_messages: OrderedDict[Any, str] = OrderedDict()
+
+        def _mark_prechecked(ctx: context.EventContext) -> None:
+            qid = getattr(ctx, "query_id", None)
+            if not qid:
+                return
+            text = str(getattr(ctx.event, "text_message", "") or "").strip()
+            self._prechecked_messages[qid] = text
+            self._prechecked_messages.move_to_end(qid)
+            while len(self._prechecked_messages) > 256:
+                self._prechecked_messages.popitem(last=False)
 
         @self.handler(events.PersonMessageReceived)
         async def on_private_yuketang(ctx: context.EventContext):
@@ -70,13 +87,13 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
                 return
             if await handle_card_page(self.plugin, ctx):
                 return
-            if getattr(self.plugin, 'library_automation', None) is not None and await self.plugin.library_automation.handle(ctx, is_group=False):
-                return
             if await self._kit_binding.handle(ctx, is_group=False):
                 return
             if await self._confirmation_shortcut.handle(ctx):
                 return
-            await self._yuketang_login.handle(ctx, is_group=False)
+            if await self._yuketang_login.handle(ctx, is_group=False):
+                return
+            _mark_prechecked(ctx)
 
         @self.handler(events.GroupMessageReceived)
         async def on_group_yuketang(ctx: context.EventContext):
@@ -86,38 +103,49 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
                 return
             if await handle_card_page(self.plugin, ctx):
                 return
-            if getattr(self.plugin, 'library_automation', None) is not None and await self.plugin.library_automation.handle(ctx, is_group=True):
-                return
             if await self._kit_binding.handle(ctx, is_group=True):
                 return
             if await self._confirmation_shortcut.handle(ctx):
                 return
-            await self._yuketang_login.handle(ctx, is_group=True)
+            if await self._yuketang_login.handle(ctx, is_group=True):
+                return
+            _mark_prechecked(ctx)
 
         @self.handler(events.PersonNormalMessageReceived)
         async def on_private_sensitive_command(ctx: context.EventContext):
-            if not await self._maybe_handle_electricity(ctx, is_group=False):
-                await self._maybe_handle_sensitive_command(ctx, is_group=False)
+            text = str(getattr(ctx.event, "text_message", "") or "").strip()
+            spec = inspect_cli_command(text)
+            if not await self._maybe_handle_electricity(ctx, is_group=False, text=text, spec=spec):
+                await self._maybe_handle_sensitive_command(ctx, is_group=False, text=text, spec=spec)
 
         @self.handler(events.GroupNormalMessageReceived)
         async def on_group_sensitive_command(ctx: context.EventContext):
-            if not await self._maybe_handle_electricity(ctx, is_group=True):
-                await self._maybe_handle_sensitive_command(ctx, is_group=True)
+            text = str(getattr(ctx.event, "text_message", "") or "").strip()
+            spec = inspect_cli_command(text)
+            if not await self._maybe_handle_electricity(ctx, is_group=True, text=text, spec=spec):
+                await self._maybe_handle_sensitive_command(ctx, is_group=True, text=text, spec=spec)
 
         @self.handler(events.NormalMessageResponded)
         async def on_campus_reply(ctx: context.EventContext):
             # SDK 0.4.13 invokes only the first matching listener component.
             await present_card(ctx, plugin=self.plugin)
 
+        account_checked: OrderedDict[tuple[Any, int], bool] = OrderedDict()
         for event_type in (
             events.PersonMessageReceived, events.GroupMessageReceived,
             events.PersonNormalMessageReceived, events.GroupNormalMessageReceived,
         ):
             wrapped = []
             for handler in self.registered_handlers[event_type]:
-                async def account_first(ctx, handler=handler):
-                    if not await self._account_login.handle(ctx):
-                        await handler(ctx)
+                async def account_first(ctx, handler=handler, event_type=event_type):
+                    check_key = (event_type, id(ctx))
+                    if check_key not in account_checked:
+                        account_checked[check_key] = True
+                        while len(account_checked) > 128:
+                            account_checked.popitem(last=False)
+                        if await self._account_login.handle(ctx):
+                            return
+                    await handler(ctx)
                 wrapped.append(account_first)
             self.registered_handlers[event_type] = wrapped
 
@@ -139,7 +167,7 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
         if self._prompt_has_runtime_marker(ctx.event.default_prompt):
             return
 
-        runtime_context = await self._get_or_create_runtime_context(ctx)
+        runtime_context = await self._get_or_create_runtime_context(ctx, query_vars=query_vars)
         if not isinstance(runtime_context, dict):
             return
         prompt_block = self._format_minimal_runtime_prompt(runtime_context)
@@ -151,7 +179,7 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
         # Use this query's authenticated identity captured before model entry.
         kind = self._normalize_launcher_type(query_vars.get("henu_launcher_type") or query_vars.get("launcher_type"))
         menu_context = ""
-        if kind == "person":
+        if kind == "person" and getattr(self.plugin, "_library_maps", None):
             session = provider_session.Session(
                 launcher_type=provider_session.LauncherTypes.PERSON,
                 launcher_id=str(query_vars.get("henu_launcher_id") or query_vars.get("launcher_id") or ""),
@@ -169,8 +197,14 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
             provider_message.Message(role="system", content=prompt_block)
         )
 
-    async def _get_or_create_runtime_context(self, ctx: context.EventContext) -> dict | None:
-        query_vars = await self._safe_get_query_vars(ctx)
+    async def _get_or_create_runtime_context(
+        self,
+        ctx: context.EventContext,
+        *,
+        query_vars: dict[str, object] | None = None,
+    ) -> dict | None:
+        if query_vars is None:
+            query_vars = await self._safe_get_query_vars(ctx)
         cached = query_vars.get("_henu_runtime_context")
         if (
             isinstance(cached, dict)
@@ -213,14 +247,43 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
             "launcher_id": launcher_id,
             "launcher_type": launcher_type,
         }
-        runtime_context = await self._run_with_user_storage(
-            session,
-            identity_hint,
-            service.get_runtime_context,
-            session,
-            identity_hint,
-            self._DEFAULT_TIMEZONE,
+        is_default_hardened = (
+            isinstance(service, HardenedHenuPluginService)
+            and type(service).get_runtime_context is HardenedHenuPluginService.get_runtime_context
+            and "get_runtime_context" not in vars(service)
         )
+        if is_default_hardened:
+            storage_key = _resolve_storage_key(session, identity_hint)
+            if ACCOUNT_CONTEXT_CACHE.get(f"user:{storage_key}:account_context") is not None:
+                runtime_context = await asyncio.to_thread(
+                    service.get_runtime_context,
+                    session,
+                    identity_hint,
+                    self._DEFAULT_TIMEZONE,
+                )
+            else:
+                adapter = PluginStorageAdapter(self.plugin, storage_key, read_only=True, keys=("profile",))
+                user_paths = await adapter.load_all()
+                set_current_user_paths(user_paths)
+                try:
+                    runtime_context = await asyncio.to_thread(
+                        service.get_runtime_context,
+                        session,
+                        identity_hint,
+                        self._DEFAULT_TIMEZONE,
+                    )
+                finally:
+                    set_current_user_paths(None)
+                    await adapter.abort()
+        else:
+            runtime_context = await self._run_with_user_storage(
+                session,
+                identity_hint,
+                service.get_runtime_context,
+                session,
+                identity_hint,
+                self._DEFAULT_TIMEZONE,
+            )
         if not isinstance(runtime_context, dict):
             return None
         runtime_context["request_query_id"] = ctx.query_id
@@ -269,10 +332,19 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
             ]
         )
 
-    async def _maybe_handle_electricity(self, ctx: context.EventContext, *, is_group: bool) -> bool:
+    async def _maybe_handle_electricity(
+        self,
+        ctx: context.EventContext,
+        *,
+        is_group: bool,
+        text: str | None = None,
+        spec: Any = None,
+    ) -> bool:
         event = ctx.event
-        text = str(getattr(event, "text_message", "") or "").strip()
-        spec = inspect_cli_command(text)
+        if text is None:
+            text = str(getattr(event, "text_message", "") or "").strip()
+        if spec is None:
+            spec = inspect_cli_command(text)
         address = None
         if spec.resolved_tool != "electricity_query":
             phrase = re.fullmatch(r"(?:帮我查|查询|查)\s*(.+?)(?:的)?(?:电量|电费)", text)
@@ -313,27 +385,37 @@ class SafeIdentityCaptureListener(IdentityCaptureListener):
         ctx: context.EventContext,
         *,
         is_group: bool,
+        text: str | None = None,
+        spec: Any = None,
     ) -> None:
-        custom_events = getattr(self.plugin, 'custom_events', None)
-        if custom_events is not None and await custom_events.handle(ctx, is_group=is_group):
+        if text is None:
+            text = str(getattr(ctx.event, "text_message", "") or "").strip()
+        qid = getattr(ctx, "query_id", None)
+        prechecked = getattr(self, "_prechecked_messages", None)
+        already_prechecked = bool(qid and isinstance(prechecked, OrderedDict) and prechecked.get(qid) == text)
+        if not already_prechecked:
+            custom_events = getattr(self.plugin, 'custom_events', None)
+            if custom_events is not None and await custom_events.handle(ctx, is_group=is_group):
+                return
+            automation = getattr(self.plugin, 'library_automation', None)
+            if automation is not None and await automation.handle(ctx, is_group=is_group):
+                return
+            kit_binding = getattr(self, '_kit_binding', None)
+            if kit_binding is not None and await kit_binding.handle(ctx, is_group=is_group):
+                return
+            if await self._confirmation_shortcut.handle(ctx):
+                return
+            if await self._yuketang_login.handle(ctx, is_group=is_group):
+                return
+            if await handle_menu_query(self.plugin, ctx):
+                return
+            if await handle_navigation(self.plugin, ctx, listener=self, skip_subhandlers=True):
+                return
+        elif await handle_menu_query(self.plugin, ctx, skip_subhandlers=True):
             return
-        automation = getattr(self.plugin, 'library_automation', None)
-        if automation is not None and await automation.handle(ctx, is_group=is_group):
-            return
-        kit_binding = getattr(self, '_kit_binding', None)
-        if kit_binding is not None and await kit_binding.handle(ctx, is_group=is_group):
-            return
-        if await self._confirmation_shortcut.handle(ctx):
-            return
-        if await self._yuketang_login.handle(ctx, is_group=is_group):
-            return
-        if await handle_menu_query(self.plugin, ctx):
-            return
-        if await handle_navigation(self.plugin, ctx, listener=self):
-            return
-        text = str(getattr(ctx.event, "text_message", "") or "").strip()
         compact = " ".join(text.lower().split())
-        spec = inspect_cli_command(text)
+        if spec is None:
+            spec = inspect_cli_command(text)
         parser_sensitive = spec.resolved_tool in self._SENSITIVE_TOOLS
         yuketang_credential_intent = (
             compact.startswith(("yuketang ", "雨课堂 "))

@@ -8,7 +8,11 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from Crypto.Cipher import DES3
+from cryptography.hazmat.primitives.ciphers import Cipher, modes
+try:
+    from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+except ImportError:
+    from cryptography.hazmat.primitives.ciphers.algorithms import TripleDES
 
 from campus_core.wmxy_auth import (
     CHANGE_KEY_URL,
@@ -29,12 +33,14 @@ SESSION = "synthetic-session"
 
 
 def des(data: bytes, key: str = KEY, *, decrypt: bool = False) -> bytes:
-    cipher = DES3.new(key.encode()[:24], DES3.MODE_CBC, IV)
+    cipher = Cipher(TripleDES(key.encode()[:24]), modes.CBC(IV))
     if decrypt:
-        padded = cipher.decrypt(data)
+        decryptor = cipher.decryptor()
+        padded = decryptor.update(data) + decryptor.finalize()
         return padded[:-padded[-1]]
     pad = 8 - len(data) % 8
-    return cipher.encrypt(data + bytes([pad]) * pad)
+    encryptor = cipher.encryptor()
+    return encryptor.update(data + bytes([pad]) * pad) + encryptor.finalize()
 
 
 def make_server(user, *, bad_sign=False, seen=None, failure=None):

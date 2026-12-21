@@ -45,10 +45,11 @@ from henu_plugin.storage_adapter import (
     SHARED_CALIBRATION_FILE,
     SHARED_PERIOD_TIME_FILE,
     SHARED_XIQUEER_FILE,
+    UserStoragePaths,
 )
 from henu_plugin import yuketang_config
 from henu_plugin import bridge_client
-from henu_plugin.kit_client import ENV_FILE
+from henu_plugin.kit_client import ENV_FILE, read_env_file
 from henu_plugin.yuketang_catalog import CatalogError, RainCatalog, resolve_classroom
 from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH, QuizError, RainQuiz
 
@@ -79,24 +80,6 @@ _CURRENT_USER_PATHS: contextvars.ContextVar["UserStoragePaths | None"] = context
 )
 
 
-def _run_in_user_storage(
-    paths: "UserStoragePaths | None",
-    func: Callable[..., Any],
-    *args: Any,
-) -> Any:
-    """Execute a sync function under user storage paths.
-
-    This reuses HenuPluginService._activate_user_storage for the actual
-    global-path activation, including the shared _RUNTIME_STATE_LOCK logic.
-    """
-    if paths is None:
-        return func(*args)
-
-    service = HenuPluginService(Path(__file__).resolve().parent)
-    with service._activate_user_storage(paths):
-        return func(*args)
-
-
 def set_current_user_paths(paths: "UserStoragePaths | None") -> None:
     """Set the current user's storage paths for the active execution context."""
     _CURRENT_USER_PATHS.set(paths)
@@ -105,21 +88,6 @@ def set_current_user_paths(paths: "UserStoragePaths | None") -> None:
 def get_current_user_paths() -> "UserStoragePaths | None":
     """Get the current user's storage paths."""
     return _CURRENT_USER_PATHS.get()
-
-
-@dataclass(frozen=True)
-class UserStoragePaths:
-    user_root: Path
-    profile_file: Path
-    xk_cookie_file: Path
-    library_cookie_file: Path
-    seminar_signin_task_file: Path
-    schedule_file: Path
-    yunfz_token_file: Path
-    cas_cookie_file: Path
-    yuketang_config_file: Path
-    output_dir: Path
-    shared_data_dir: Path  # 公共共享缓存目录（data/shared/）
 
 
 def _text(value: Any, *, strip: bool = True) -> str:
@@ -158,10 +126,7 @@ def _electricity_context_path(configured_path: str = "") -> Path | None:
     value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "").strip() or configured_path
     if not value:
         with contextlib.suppress(FileNotFoundError):
-            for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-                key, sep, raw = line.partition("=")
-                if sep and key.strip() == "HENU_ELECTRICITY_CONTEXT":
-                    value = (shlex.split(raw, comments=True) or [""])[0]
+            value = read_env_file(ENV_FILE, {"HENU_ELECTRICITY_CONTEXT"}).get("HENU_ELECTRICITY_CONTEXT", "")
     return ENV_FILE.parent / Path(value.strip()).expanduser() if value.strip() else None
 
 

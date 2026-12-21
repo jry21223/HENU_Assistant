@@ -261,6 +261,8 @@ tests/
 .venv/bin/pytest
 ```
 
+分支可用性、真实入口与电费测试见[手动验收标准](docs/manual-acceptance.md)。
+
 ## 边界
 
 - 需要河大学生账号与可访问校园系统的网络。  

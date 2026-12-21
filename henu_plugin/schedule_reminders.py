@@ -87,7 +87,12 @@ class ScheduleReminders:
     async def query(self, sender):
         from henu_plugin.reminder_schedule import read_saved_schedule
         from henu_plugin.storage_adapter import PluginStorageAdapter
-        adapter = PluginStorageAdapter(self.plugin, sender, read_only=True)
+        adapter = PluginStorageAdapter(
+            self.plugin,
+            sender,
+            read_only=True,
+            keys=("profile", "schedule", "shared:period_time"),
+        )
         try:
             paths = await adapter.load_all()
             saved_clock = json.loads((paths.shared_data_dir / "period_time_config.json").read_text())
@@ -171,47 +176,64 @@ class ScheduleReminders:
         now = now or datetime.now(ZONE)
         async with self.lock:
             data = await self.read()
-            for sender, item in data.items():
-                if not item.get('enabled'):
-                    continue
+            enabled_senders = [
+                (sender, item.get('bot'), item.get('test_due'))
+                for sender, item in data.items()
+                if item.get('enabled')
+            ]
+        cutoff = (now.date() - timedelta(days=7)).isoformat()
+        for sender, bot, test_due in enabled_senders:
+            try:
+                events = []
+                if test_due and datetime.fromisoformat(test_due) <= now:
+                    events.append(('test:' + test_due, Card('课前提醒测试', '后台定时测试 · 非真实上课提醒', ('这条测试由后台调度发送，用于确认QQ提醒通道。实际课程按教学周，在上课前15分钟提醒。',))))
                 try:
-                    journal = item.setdefault('journal', {})
-                    # Keep seven days of dedupe receipts, including uncertain sends.
-                    journal = {k: v for k, v in journal.items() if v['date'] >= (now.date() - timedelta(days=7)).isoformat()}
+                    result = await self.query(sender)
+                except Exception:
+                    result = {}
+                for key, course in due_courses(result, now):
+                    card = Card('还有15分钟上课', now.strftime('%m月%d日') + ' · 课前提醒', (
+                        '**' + escape(course.get('course') or '课程') + '**',
+                        escape(course.get('clock_start', '') + '–' + course.get('clock_end', '') + ' · ' + str(course.get('period') or '')),
+                        '地点：' + escape(course.get('location') or '未标注'),
+                    ))
+                    events.append((key, card))
+                if not events:
+                    continue
+                claimed = []
+                async with self.lock:
+                    data = await self.read()
+                    item = data.get(sender)
+                    if not item or not item.get('enabled'):
+                        continue
+                    journal = {k: v for k, v in item.get('journal', {}).items() if v['date'] >= cutoff}
                     item['journal'] = journal
-                    events = []
-                    test_due = item.get('test_due')
-                    if test_due and datetime.fromisoformat(test_due) <= now:
-                        item.pop('test_due')
-                        events.append(('test:' + test_due, Card('课前提醒测试', '后台定时测试 · 非真实上课提醒', ('这条测试由后台调度发送，用于确认QQ提醒通道。实际课程按教学周，在上课前15分钟提醒。',))))
-                    try:
-                        result = await self.query(sender)
-                    except Exception:
-                        result = {}
-                    for key, course in due_courses(result, now):
-                        card = Card('还有15分钟上课', now.strftime('%m月%d日') + ' · 课前提醒', (
-                            '**' + escape(course.get('course') or '课程') + '**',
-                            escape(course.get('clock_start', '') + '–' + course.get('clock_end', '') + ' · ' + str(course.get('period') or '')),
-                            '地点：' + escape(course.get('location') or '未标注'),
-                        ))
-                        events.append((key, card))
+                    if test_due and item.get('test_due') == test_due:
+                        item.pop('test_due', None)
                     for key, card in events:
                         if key in journal:
                             continue
                         journal[key] = {'date': now.date().isoformat(), 'status': 'unknown'}
                         item['last_delivery'] = 'unknown'
+                        claimed.append((key, card))
+                    if claimed:
                         # Persist claim BEFORE sending. Timeout/crash is never auto-retried.
                         await self.write(data)
-                        try:
-                            await asyncio.wait_for(self.plugin.send_message(item['bot'], 'person', sender, card_chain(card.pages()[0])), timeout=15)
-                        except Exception:
-                            logger.warning('Class reminder delivery unconfirmed; automatic resend disabled')
-                            continue
-                        journal[key]['status'] = 'sent'
-                        item['last_delivery'] = 'sent'
-                        await self.write(data)
-                except Exception:
-                    logger.warning('Class reminder scan failed; user data unchanged')
+                for key, card in claimed:
+                    try:
+                        await asyncio.wait_for(self.plugin.send_message(bot, 'person', sender, card_chain(card.pages()[0])), timeout=15)
+                    except Exception:
+                        logger.warning('Class reminder delivery unconfirmed; automatic resend disabled')
+                        continue
+                    async with self.lock:
+                        data = await self.read()
+                        item = data.get(sender)
+                        if item and key in item.get('journal', {}):
+                            item['journal'][key]['status'] = 'sent'
+                            item['last_delivery'] = 'sent'
+                            await self.write(data)
+            except Exception:
+                logger.warning('Class reminder scan failed; user data unchanged')
 
     async def run(self):
         while True:

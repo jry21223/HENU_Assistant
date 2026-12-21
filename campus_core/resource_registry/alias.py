@@ -125,9 +125,7 @@ def normalize(text: str) -> str:
     text = _normalize_campus(text)
 
     # 5. 去多余空格
-    text = re.sub(r"\s+", "", text)
-
-    return text
+    return "".join(text.split())
 
 
 def _replace_cn_numbers(text: str) -> str:
@@ -140,14 +138,22 @@ def _replace_cn_numbers(text: str) -> str:
     return _CN_NUMBER_RE.sub(_replacer, text)
 
 
+_SORTED_CAMPUS_ALIASES = tuple(sorted(_CAMPUS_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True))
+
+
 def _normalize_campus(text: str) -> str:
     """归一化校区名称（仅替换校区部分，保留其余文本）。"""
-    sorted_aliases = sorted(_CAMPUS_ALIASES.keys(), key=len, reverse=True)
-    for alias in sorted_aliases:
+    for alias, target in _SORTED_CAMPUS_ALIASES:
         if alias in text:
             # 只替换校区别名为标准名称，保留其余文本
-            return text.replace(alias, _CAMPUS_ALIASES[alias], 1)
+            return text.replace(alias, target, 1)
     return text
+
+
+_NORMALIZED_BUILDING_SPECIAL = tuple(
+    (special.lower(), normalize(special).lower(), target)
+    for special, target in _BUILDING_SPECIAL.items()
+)
 
 
 def normalize_campus_name(name: str) -> str:
@@ -169,8 +175,8 @@ def normalize_building_name(name: str) -> str:
     name = _replace_cn_numbers(name)
     # 特殊映射
     lower = name.lower()
-    for special, target in _BUILDING_SPECIAL.items():
-        if lower == special.lower() or lower == normalize(special).lower():
+    for special_lower, special_norm_lower, target in _NORMALIZED_BUILDING_SPECIAL:
+        if lower == special_lower or lower == special_norm_lower:
             return target
     return name
 

@@ -14,21 +14,65 @@ import time
 from urllib.parse import urlsplit
 
 import requests
+import threading
+
+_ORIG_POST = requests.post
+_THREAD_LOCAL = threading.local()
+
+
+def _pooled_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_LOCAL.session = session
+    return session
+
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 FIELDS = ("CORE_URL", "PORTAL_URL", "CLIENT_ID", "KEY_ID", "SECRET", "BOT_UUID")
+_ENV_CACHE: dict[str, tuple[tuple[int, int, int] | None, dict[str, str]]] = {}
+
+
+def read_env_file(path: Path, keys: set[str] | frozenset[str] | None = None) -> dict[str, str]:
+    """Read and stat-cache raw key=value pairs from a .env file; parse only requested keys."""
+    cache_key = str(path.resolve())
+    try:
+        st = os.stat(path)
+        sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        sig = None
+    cached = _ENV_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        raw_map = cached[1]
+    elif sig is None:
+        raw_map = {}
+        _ENV_CACHE[cache_key] = (None, raw_map)
+    else:
+        raw_map = {}
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            _ENV_CACHE[cache_key] = (None, {})
+            return {}
+        for line in content.splitlines():
+            key, sep, raw = line.partition("=")
+            if sep:
+                name = key.strip()
+                if name:
+                    raw_map[name] = raw
+        if len(_ENV_CACHE) >= 16 and cache_key not in _ENV_CACHE:
+            _ENV_CACHE.pop(next(iter(_ENV_CACHE)), None)
+        _ENV_CACHE[cache_key] = (sig, raw_map)
+    targets = raw_map.keys() if keys is None else (k for k in keys if k in raw_map)
+    parsed: dict[str, str] = {}
+    for name in targets:
+        parts = shlex.split(raw_map[name], comments=True)
+        parsed[name] = parts[0] if parts else ""
+    return parsed
 
 
 def kit_settings():
-    values = {}
-    try:
-        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            key, sep, raw = line.partition("=")
-            if sep and key.strip() in {"HENU_KIT_" + field for field in FIELDS}:
-                parts = shlex.split(raw, comments=True)
-                values[key.strip()] = parts[0] if parts else ""
-    except FileNotFoundError:
-        pass
+    values = read_env_file(ENV_FILE, {"HENU_KIT_" + field for field in FIELDS})
     settings = {
         field.lower(): os.environ.get(
             "HENU_KIT_" + field, values.get("HENU_KIT_" + field, "")
@@ -88,7 +132,8 @@ def kit_request(settings, action, payload):
         .rstrip("=")
     )
     try:
-        with requests.post(
+        poster = _pooled_session().post if requests.post is _ORIG_POST else requests.post
+        with poster(
             settings["core_url"] + path,
             data=raw,
             timeout=(3, 8),

@@ -32,9 +32,16 @@ def plans():
     return json.loads((Path(__file__).with_name('assets') / 'classroom-plans.data').read_text())
 
 
+@lru_cache(maxsize=1)
+def _catalog_room_sets() -> dict[str, frozenset[str]]:
+    return {
+        key: frozenset(r['name'] for r in entry.get('rooms', []))
+        for key, entry in plans().items()
+    }
+
+
 def catalog_name(campus, building, name):
-    entry = plans().get(f'{campus}-{building}', {})
-    return name if any(r['name'] == name for r in entry.get('rooms', [])) else ''
+    return name if name in _catalog_room_sets().get(f'{campus}-{building}', ()) else ''
 
 
 def uses_zhengzhou_schedule(campus):
@@ -273,5 +280,5 @@ def render_catalog_plan(entry, query, available, all_day, periods, *, font_cache
     content_bottom = ImageChops.difference(image, Image.new('RGB', image.size, '#f6f8fa')).getbbox()[3]
     image = image.crop((0, 0, 1280, content_bottom + 48))
     output = io.BytesIO()
-    image.save(output, 'PNG', optimize=True, pnginfo=metadata)
+    image.save(output, 'PNG', compress_level=6, pnginfo=metadata)
     return output.getvalue()

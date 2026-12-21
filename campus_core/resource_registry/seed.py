@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from .models import ResourceRecord, build_resource_id
-from .registry import get_stats, upsert_resource
-from .storage import load_sync_state, update_sync_state
+from .registry import upsert_resources
+from .storage import load_sync_state, registry_transaction, update_sync_state
 
 _logger = logging.getLogger(__name__)
 
@@ -53,7 +53,10 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
     except (json.JSONDecodeError, OSError) as exc:
         return {"loaded": False, "synced_count": 0, "msg": f"seed 文件解析失败: {exc}"}
 
-    synced = 0
+    from .alias import generate_aliases, normalize_building_name, normalize_room_name
+
+    now = _now_iso()
+    records: list[ResourceRecord] = []
 
     for campus_code, campus_info in seed_data.items():
         if not isinstance(campus_info, dict):
@@ -63,7 +66,7 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
 
         # ── 校区资源 ──
         campus_rid = build_resource_id("campus", campus_code=campus_code)
-        upsert_resource(
+        records.append(
             ResourceRecord(
                 resource_id=campus_rid,
                 resource_type="campus",
@@ -72,10 +75,9 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
                 aliases=[campus_name],
                 source={"system": "xk", "source_id": campus_code},
                 location={"campusCode": campus_code, "campusName": campus_name},
-                updated_at=_now_iso(),
+                updated_at=now,
             )
         )
-        synced += 1
 
         # ── 楼房资源 ──
         buildings = campus_info.get("buildings", {})
@@ -84,15 +86,12 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
                 continue
 
             building_name = building_info.get("building_name", building_code)
-
-            from .alias import generate_aliases, normalize_building_name
-
             cn_building = normalize_building_name(building_name)
 
             building_rid = build_resource_id(
                 "building", campus_code=campus_code, building_code=building_code
             )
-            upsert_resource(
+            records.append(
                 ResourceRecord(
                     resource_id=building_rid,
                     resource_type="building",
@@ -109,10 +108,9 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
                         "buildingCode": building_code,
                         "buildingName": building_name,
                     },
-                    updated_at=_now_iso(),
+                    updated_at=now,
                 )
             )
-            synced += 1
 
             # ── 教室资源 ──
             classrooms = building_info.get("classrooms", [])
@@ -124,8 +122,6 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
 
                 if not room_id or not room_name:
                     continue
-
-                from .alias import generate_aliases as gen_alias, normalize_room_name
 
                 cn_room = normalize_room_name(room_name)
 
@@ -139,7 +135,7 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
                 canonical_name = f"{cn_building}{short_room}"
 
                 # 生成别名：包含原始中文数字形式
-                aliases = gen_alias(campus_name, building_name, room_name)
+                aliases = generate_aliases(campus_name, building_name, room_name)
                 # 额外保留原始 room_name 作为别名
                 if room_name not in aliases:
                     aliases.append(room_name)
@@ -153,7 +149,7 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
                     room_id=room_id,
                 )
 
-                upsert_resource(
+                records.append(
                     ResourceRecord(
                         resource_id=rid,
                         resource_type="classroom",
@@ -180,10 +176,13 @@ def preload_seed_if_needed(force: bool = False) -> dict[str, Any]:
                             "type_name": type_name,
                             "from_seed": True,
                         },
-                        updated_at=_now_iso(),
+                        updated_at=now,
                     )
                 )
-                synced += 1
 
-    update_sync_state("seed_classrooms", "loaded", {"synced_count": synced})
+    synced = len(records)
+    with registry_transaction():
+        if records:
+            upsert_resources(records)
+        update_sync_state("seed_classrooms", "loaded", {"synced_count": synced})
     return {"loaded": True, "synced_count": synced, "msg": f"从 seed 导入 {synced} 条资源"}

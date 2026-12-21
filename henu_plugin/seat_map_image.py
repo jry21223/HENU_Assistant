@@ -85,12 +85,14 @@ def render_seat_map(title, window, rows, fetched):
     gaps_x = [
         b - a
         for values in by_row.values()
-        for a, b in zip(sorted(values), sorted(values)[1:])
+        for s in (sorted(values),)
+        for a, b in zip(s, s[1:])
     ]
     gaps_y = [
         b - a
         for values in by_column.values()
-        for a, b in zip(sorted(values), sorted(values)[1:])
+        for s in (sorted(values),)
+        for a, b in zip(s, s[1:])
     ]
     width = min(standard_w * 0.92, min(gaps_x) * 0.84 if gaps_x else standard_w) * 39.36
     height = (
@@ -111,7 +113,8 @@ def render_seat_map(title, window, rows, fetched):
         fonts,
         fill=(65, 75, 90),
     )
-    counts = Counter(seat_state(r) for r in rows)
+    states = [seat_state(r) for r in rows]
+    counts = Counter(states)
     for index, (state, label) in enumerate(
         [
             ("free", "空闲"),
@@ -132,7 +135,11 @@ def render_seat_map(title, window, rows, fetched):
             weight="medium",
             fill=(45, 55, 68),
         )
-    for row, name, x, y, w, h in geometry:
+    hi = min(34, size_px)
+    limit = size_px - 6
+    last_size_by_len: dict[int, int] = {}
+
+    for (_, name, x, y, w, h), state in zip(geometry, states):
         center_x = 80 + columns[x + w / 2] * 39.36
         center_y = 300 + rows_y[y + h / 2] * 22.14
         left, top = round(center_x - size_px / 2), round(center_y - size_px / 2)
@@ -140,17 +147,38 @@ def render_seat_map(title, window, rows, fetched):
         draw.rounded_rectangle(
             (left, top, right, bottom),
             radius=8,
-            fill=COLORS[seat_state(row)],
+            fill=COLORS[state],
             outline="white",
             width=2,
         )
         center = ((left + right) / 2, (top + bottom) / 2)
-        for size in range(min(34, size_px), 5, -1):
-            bounds = draw.textbbox((0, 0), name, font=fonts(size, "medium"))
-            if bounds[2] - bounds[0] <= size_px - 6 and bounds[3] - bounds[1] <= size_px - 6:
-                break
-        else:
-            raise ValueError("seat label does not fit its color block")
+
+        def measure(sz: int):
+            bb = draw.textbbox((0, 0), name, font=fonts(sz, "medium"))
+            return bb, bb[2] - bb[0] <= limit and bb[3] - bb[1] <= limit
+
+        size = 0
+        bounds = None
+        hint = last_size_by_len.get(len(name))
+        if hint is not None and 6 <= hint <= hi:
+            hb, h_ok = measure(hint)
+            if h_ok and (hint == hi or not measure(hint + 1)[1]):
+                size, bounds = hint, hb
+        if bounds is None:
+            lo, up = 6, hi
+            best_sz, best_bb = 0, None
+            while lo <= up:
+                mid = (lo + up) // 2
+                mb, m_ok = measure(mid)
+                if m_ok:
+                    best_sz, best_bb = mid, mb
+                    lo = mid + 1
+                else:
+                    up = mid - 1
+            if best_bb is None:
+                raise ValueError("seat label does not fit its color block")
+            size, bounds = best_sz, best_bb
+        last_size_by_len[len(name)] = size
         origin = (center[0] - (bounds[0] + bounds[2]) / 2,
                   center[1] - (bounds[1] + bounds[3]) / 2)
         draw_text(draw, origin, name, size, fonts, weight="medium", fill="white")
@@ -164,5 +192,5 @@ def render_seat_map(title, window, rows, fetched):
         fill=(65, 75, 90),
     )
     out = io.BytesIO()
-    image.save(out, format="PNG", optimize=True)
+    image.save(out, format="PNG", compress_level=6)
     return out.getvalue()

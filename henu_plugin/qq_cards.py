@@ -18,10 +18,14 @@ MAX_BYTES = 3600
 MAX_PAGES = 20
 PAGE_TTL = 600
 PRIVATE_NOTICE = "个人信息仅在私聊中展示。请私聊机器人继续此操作。"
+_PAGE_REQ_RE = re.compile(r"下一页|上一页|卡片第\s*[1-9]\d{0,2}\s*页")
+_SECRET_FLAG_RE = re.compile(r"(?i)--(?:password|passwd|cookie|data|token|authorization|api[-_]?key|x[-_]?access[-_]?token)\b")
+_SECRET_KV_RE = re.compile(r"(?i)\b(password|cookie|access_token|authorization|secret)\s*[:=]\s*\S+")
+_MD_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()#!|~])")
 
 
 def is_page_request(text: str) -> bool:
-    return bool(re.fullmatch(r"下一页|上一页|卡片第\s*[1-9]\d{0,2}\s*页", text))
+    return bool(_PAGE_REQ_RE.fullmatch(text))
 
 
 def page_request_text(chain: list) -> str:
@@ -69,12 +73,15 @@ TOOL_TITLES = {
 def escape(value: Any, limit: int = 500) -> str:
     """Bound and neutralize external Markdown, mentions and control characters."""
     text = str(value if value is not None else "")
-    text = "".join(c for c in text if c == "\n" or unicodedata.category(c) not in {"Cc", "Cf"})
-    if re.search(r"(?i)--(?:password|passwd|cookie|data|token|authorization|api[-_]?key|x[-_]?access[-_]?token)\b", text):
+    if not text.isascii():
+        text = "".join(c for c in text if c == "\n" or unicodedata.category(c) not in {"Cc", "Cf"})
+    else:
+        text = "".join(c for c in text if c == "\n" or (ord(c) >= 0x20 and ord(c) != 0x7F))
+    if _SECRET_FLAG_RE.search(text):
         text = redact_cli_command(text)
-    text = re.sub(r"(?i)\b(password|cookie|access_token|authorization|secret)\s*[:=]\s*\S+", r"\1=已隐藏", text)
+    text = _SECRET_KV_RE.sub(r"\1=已隐藏", text)
     text = text.replace("<", "＜").replace(">", "＞").replace("@", "＠")
-    text = re.sub(r"([\\`*_{}\[\]()#!|~])", r"\\\1", text)
+    text = _MD_ESCAPE_RE.sub(r"\\\1", text)
     return text[:limit] + ("…" if len(text) > limit else "")
 
 
@@ -850,6 +857,13 @@ async def _deliver_presentation(ctx, plugin, owner):
         # flight. Only clear the old paging entry this read actually saw.
         if pages or plan.get('more') or cache(plugin).entries.get(owner) is previous_pages:
             cache(plugin).put(owner, pages + plan.get('more', []), current=len(pages)-1)
+    if store is not None and plan.get('images'):
+        entry = store.requests.get((*owner, ctx.query_id))
+        if entry is not None:
+            for ref in plan.get('images', []):
+                asset = entry.assets.get(ref)
+                if asset is not None:
+                    asset.image = None
 
 
 async def present_card(ctx, *, plugin: Any = None):
@@ -859,6 +873,8 @@ async def present_card(ctx, *, plugin: Any = None):
         variables = await ctx.get_query_vars()
         card = variables.get("_henu_card")
         plan = variables.get('_henu_presentation')
+        if not isinstance(plan, dict) and not isinstance(card, dict):
+            return
         owner = scope(str(await ctx.get_bot_uuid() or ""), ctx.event)
         if (isinstance(plan, dict) and owner is not None and plan.get('owner') == list(owner)
                 and plan.get('query_id') == getattr(ctx, 'query_id', None)

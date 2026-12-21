@@ -21,6 +21,11 @@ def _covered_codepoints() -> array:
     return array("I", (int(value, 16) for value in data["codepoints"].split(",")))
 
 
+@lru_cache(maxsize=1)
+def _covered_chars() -> frozenset[str]:
+    return frozenset(chr(cp) for cp in _covered_codepoints())
+
+
 def new_font_cache():
     """Return a per-render font cache; never share FreeType objects between requests."""
     from PIL import ImageFont
@@ -36,10 +41,11 @@ def new_font_cache():
 
 def draw_text(draw, xy, value, size: int, fonts, *, weight: str = "regular", **kwargs) -> None:
     text = str(value)
-    covered = _covered_codepoints()
-    for char in text:
-        codepoint = ord(char)
-        index = bisect_left(covered, codepoint)
-        if index == len(covered) or covered[index] != codepoint:
-            raise ValueError(f"HENU UI font missing U+{codepoint:04X}")
+    if not _covered_chars().issuperset(text):
+        covered = _covered_codepoints()
+        for char in text:
+            codepoint = ord(char)
+            index = bisect_left(covered, codepoint)
+            if index == len(covered) or covered[index] != codepoint:
+                raise ValueError(f"HENU UI font missing U+{codepoint:04X}")
     draw.text(xy, text, font=fonts(size, weight), **kwargs)

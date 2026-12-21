@@ -17,8 +17,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from lxml import html
-
 from .models import ScheduleCell
 
 # 课程文本解析正则
@@ -29,6 +27,10 @@ _COURSE_LINE_RE = re.compile(
 
 # 周次表达式解析
 _WEEK_RANGE_RE = re.compile(r"\[([^\]]+)\]周")
+_ROOM_INFO_RE = re.compile(r"教室[：:]\s*(.+?)\((\d+)\)")
+_DETAIL_SPLIT_RE = re.compile(r"[\r\n]+")
+_HTML_LINE_SPLIT_RE = re.compile(r"<br\s*/?>|\n")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def _norm(text: str) -> str:
@@ -171,7 +173,11 @@ def _parse_div_id(div_id: str) -> tuple[int, int, int]:
         return (0, 0, 0)
 
 
-def _extract_classroom_info(doc: html.HtmlElement, table_index: int) -> dict[str, str]:
+def _extract_classroom_info(
+    doc: Any,
+    table_index: int,
+    tables_by_id: dict[str, Any] | None = None,
+) -> dict[str, str]:
     """从 HTML 中提取指定 table 对应的教室信息。
 
     查找 table 前方的描述文本，如 "教室：十号楼101(160)"。
@@ -179,18 +185,23 @@ def _extract_classroom_info(doc: html.HtmlElement, table_index: int) -> dict[str
     result = {"room_name": "", "capacity": "0"}
 
     # 查找 mytable{N} 的 table 元素
-    tables = doc.xpath(f'//table[@id="mytable{table_index}"]')
-    if not tables:
-        return result
-
-    table_el = tables[0]
+    table_id = f"mytable{table_index}"
+    if tables_by_id is not None:
+        table_el = tables_by_id.get(table_id)
+        if table_el is None:
+            return result
+    else:
+        tables = doc.xpath(f'//table[@id="{table_id}"]')
+        if not tables:
+            return result
+        table_el = tables[0]
 
     # 在 table 前面的兄弟节点或父节点中查找教室描述
     # 方式1：查找包含 "教室：" 的前导文本
     prev = table_el.getprevious()
     while prev is not None:
-        text = _norm("".join(prev.xpath(".//text()")))
-        room_match = re.search(r"教室[：:]\s*(.+?)\((\d+)\)", text)
+        text = _norm(prev.text_content())
+        room_match = _ROOM_INFO_RE.search(text)
         if room_match:
             result["room_name"] = room_match.group(1).strip()
             result["capacity"] = room_match.group(2)
@@ -200,9 +211,9 @@ def _extract_classroom_info(doc: html.HtmlElement, table_index: int) -> dict[str
     # 方式2：在父节点范围内搜索
     parent = table_el.getparent()
     if parent is not None:
-        parent_text = _norm("".join(parent.xpath(".//text()")))
+        parent_text = _norm(parent.text_content())
         # 尝试在 parent 文本中匹配 "教室：xxx(NNN)"
-        room_match = re.search(r"教室[：:]\s*(.+?)\((\d+)\)", parent_text)
+        room_match = _ROOM_INFO_RE.search(parent_text)
         if room_match:
             result["room_name"] = room_match.group(1).strip()
             result["capacity"] = room_match.group(2)
@@ -244,6 +255,8 @@ def parse_schedule_html(
         "parse_errors": [],
     }
 
+    from lxml import html
+
     try:
         doc = html.fromstring(html_text)
     except Exception as exc:
@@ -255,6 +268,12 @@ def parse_schedule_html(
     if not divs:
         result["parse_errors"].append("未找到课表单元格 (div.div1)")
         return result
+
+    tables_by_id = {
+        el.get("id"): el
+        for el in doc.xpath('//table[starts-with(@id, "mytable")]')
+        if el.get("id")
+    }
 
     # 收集所有 table_index → room_info 的映射
     room_info_cache: dict[int, dict[str, str]] = {}
@@ -271,14 +290,17 @@ def parse_schedule_html(
 
         # 获取或缓存教室信息
         if table_index not in room_info_cache:
-            room_info_cache[table_index] = _extract_classroom_info(doc, table_index)
+            room_info_cache[table_index] = _extract_classroom_info(doc, table_index, tables_by_id)
 
         room_info = room_info_cache[table_index]
         room_name = room_info["room_name"] or f"教室{table_index}"
         capacity = int(room_info["capacity"]) if room_info["capacity"].isdigit() else 0
 
-        # 获取课程文本（可能包含 <br> 分隔的多门课）
+        # Fast-skip empty schedule slots (the majority of cells)
         raw_html = div.text or ""
+        if not raw_html.strip() and len(div) == 0:
+            continue
+
         # 获取 div 内部的 HTML（子元素拼接）
         children_html = "".join(
             html.tostring(child, encoding="unicode") for child in div
@@ -290,13 +312,13 @@ def parse_schedule_html(
         # visible "...详细内容见备注N" summary (or another room's remarks).
         cell = div.getparent()
         detail = cell.get("title", "") if cell is not None and cell.tag == "td" else ""
-        if "详细内容见备注" in div.text_content() and detail.strip():
-            lines = re.split(r"[\r\n]+", detail)
+        if detail.strip() and "详细内容见备注" in div.text_content():
+            lines = _DETAIL_SPLIT_RE.split(detail)
         else:
-            lines = re.split(r"<br\s*/?>|\n", full_html)
+            lines = _HTML_LINE_SPLIT_RE.split(full_html)
         for line in lines:
             # 去除 HTML 标签，只保留文本
-            clean_line = re.sub(r"<[^>]+>", "", line)
+            clean_line = _HTML_TAG_RE.sub("", line)
             clean_line = _norm(clean_line)
             if not clean_line:
                 continue

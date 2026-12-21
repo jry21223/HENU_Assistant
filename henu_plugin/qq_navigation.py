@@ -3,6 +3,15 @@ from __future__ import annotations
 
 
 
+from datetime import datetime, timedelta
+import re
+from zoneinfo import ZoneInfo
+
+_SHANGHAI_TZ = ZoneInfo('Asia/Shanghai')
+_CLASSROOM_CMD_RE = re.compile(
+    r'查(金明|明伦|龙子湖)校区([\u4e00-\u9fffA-Za-z0-9]{1,30}楼)(?:第([1-9]\d?)周)?(?:星期([一二三四五六日天]))?(?:第([1-5])大节)?的空教室'
+)
+
 TASKS = (
     ('我的校园', (('我的状态', '查看绑定与服务状态'), ('今天课表', '查看今天的课程安排'), ('明天课表', '提前查看明天课程'), ('下一节课', '查看接下来上的课'), ('雨课堂', '选择测评并进入开始流程'), ('开始考试', '选择测评并核对开始限制'), ('同步课表', '从教务更新课表'))),
     ('找自习室', (('找自习室', '查询当前时段空教室'), ('空教室查询', '按校区楼栋时段查询'), ('图书馆座位', '查看各区域剩余座位'), ('自动预约帮助', '设置终身会员定时预约'), ('空位提醒帮助', '监控图书馆区域或单座位'))),
@@ -46,21 +55,7 @@ GUIDES = {
 }
 
 
-async def handle_navigation(plugin, ctx, *, listener=None, defer_binding=False) -> bool:
-    from henu_plugin.qq_buttons import handle
-    if await handle(plugin, ctx):
-        return True
-    from henu_plugin.qq_cards import reply_card
-    from langbot_plugin.api.entities.builtin.platform.message import At, Plain, Source
-
-    chain_object = getattr(ctx.event, 'message_chain', None)
-    if chain_object is None:
-        chain_object = getattr(getattr(ctx.event, 'query', None), 'message_chain', None)
-    chain = getattr(chain_object, 'root', None)
-    # Text-only stages must retain the original chain; never hide attachments.
-    if not chain or any(not isinstance(item, (Plain, At, Source)) for item in chain):
-        return False
-    text = ''.join(item.text for item in chain if isinstance(item, Plain)).strip()
+async def _handle_subhandlers(plugin, ctx, text: str) -> bool:
     from henu_plugin.rain_entry import handle_rain_text
     if await handle_rain_text(plugin, ctx, text):
         return True
@@ -82,18 +77,40 @@ async def handle_navigation(plugin, ctx, *, listener=None, defer_binding=False) 
             return True
         if await reminders.handle(ctx, text):
             return True
+    return False
+
+
+async def handle_navigation(plugin, ctx, *, listener=None, defer_binding=False, skip_subhandlers: bool = False) -> bool:
+    if not skip_subhandlers:
+        from henu_plugin.qq_buttons import handle
+        if await handle(plugin, ctx):
+            return True
+    from henu_plugin.qq_cards import reply_card
+    from langbot_plugin.api.entities.builtin.platform.message import At, Plain, Source
+
+    chain_object = getattr(ctx.event, 'message_chain', None)
+    if chain_object is None:
+        chain_object = getattr(getattr(ctx.event, 'query', None), 'message_chain', None)
+    chain = getattr(chain_object, 'root', None)
+    # Text-only stages must retain the original chain; never hide attachments.
+    if not chain or any(not isinstance(item, (Plain, At, Source)) for item in chain):
+        return False
+    text = ''.join(item.text for item in chain if isinstance(item, Plain)).strip()
+    if not skip_subhandlers and await _handle_subhandlers(plugin, ctx, text):
+        return True
     # Existing production credential intake must own binding intent and arm its guard.
     if text == '绑定账号' and (defer_binding or callable(getattr(listener, '_arm_credential_intake', None))):
         return False
-    automation = getattr(plugin, 'library_automation', None)
-    if automation is not None:
-        kind = getattr(getattr(ctx.event, 'launcher_type', ''), 'value', getattr(ctx.event, 'launcher_type', ''))
-        if await automation.handle(ctx, is_group=kind != 'person'):
-            return True
+    if not skip_subhandlers:
+        automation = getattr(plugin, 'library_automation', None)
+        if automation is not None:
+            kind = getattr(getattr(ctx.event, 'launcher_type', ''), 'value', getattr(ctx.event, 'launcher_type', ''))
+            if await automation.handle(ctx, is_group=kind != 'person'):
+                return True
     if text == '课表推送' and getattr(plugin, 'schedule_reminders', None) is not None:
         return False
     if classroom_command(text):
-        return await handle_menu_query(plugin, ctx)
+        return await handle_menu_query(plugin, ctx, skip_subhandlers=True)
     guide = GUIDES.get(text)
     if guide is None:
         return False
@@ -124,8 +141,7 @@ def account_binding_card() -> list[str]:
 
 def classroom_command(text: str) -> str:
     """Translate the bounded classroom guide grammar into an existing read-only query."""
-    import re
-    match = re.fullmatch(r'查(金明|明伦|龙子湖)校区([\u4e00-\u9fffA-Za-z0-9]{1,30}楼)(?:第([1-9]\d?)周)?(?:星期([一二三四五六日天]))?(?:第([1-5])大节)?的空教室', text)
+    match = _CLASSROOM_CMD_RE.fullmatch(text)
     if not match:
         return ''
     campus, building, week, day, period = match.groups()
@@ -145,21 +161,20 @@ def classroom_command(text: str) -> str:
 
 
 def menu_command(text: str, now=None) -> str:
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-    now = now or datetime.now(ZoneInfo('Asia/Shanghai'))
+    now = now or datetime.now(_SHANGHAI_TZ)
     if text in {'今天课表', '明天课表'}:
         day = now.date() + timedelta(days=int(text == '明天课表'))
         return 'schedule day --date ' + day.isoformat()
-    if classroom_command(text):
-        return classroom_command(text)
+    classroom = classroom_command(text)
+    if classroom:
+        return classroom
     return {'河宝状态': 'yunfz signin statistics', '河宝请假记录': 'yunfz leave list',
             '河宝签到任务': 'yunfz signin list', '河宝查寝任务': 'yunfz checksleep list',
             '河宝活动': 'yunfz activity list', '河宝信息收集': 'yunfz collection list', '我的状态': 'account status', '下一节课': 'schedule now', '本周课表': 'schedule week',
             '同步课表': 'schedule sync', '图书馆座位': 'library locations'}.get(text, '')
 
 
-async def handle_menu_query(plugin, ctx) -> bool:
+async def handle_menu_query(plugin, ctx, *, skip_subhandlers: bool = False) -> bool:
     """Run exact menu choices through the existing isolated CLI, without the LLM."""
     from langbot_plugin.api.entities.builtin.platform.message import At, Plain, Source
     from langbot_plugin.api.entities.builtin.provider.session import Session, LauncherTypes
@@ -172,27 +187,12 @@ async def handle_menu_query(plugin, ctx) -> bool:
     if not chain or any(not isinstance(item, (Plain, At, Source)) for item in chain):
         return False
     text = ''.join(item.text for item in chain if isinstance(item, Plain)).strip()
-    from henu_plugin.qq_buttons import handle
-    if await handle(plugin, ctx):
-        return True
-    from henu_plugin.rain_entry import handle_rain_text
-    if await handle_rain_text(plugin, ctx, text):
-        return True
-    alerts = getattr(plugin, 'library_seat_alerts', None)
-    if alerts is not None and await alerts.handle(ctx, text):
-        return True
-    from henu_plugin.library_seat_map import handle_library_text
-    if await handle_library_text(plugin, ctx, text):
-        return True
-    from henu_plugin.library_availability import handle_library_availability
-    if await handle_library_availability(plugin, ctx, text):
-        return True
-    from henu_plugin.self_study import handle_self_study
-    if await handle_self_study(plugin, ctx, text):
-        return True
-    reminders = getattr(plugin, "schedule_reminders", None)
-    if reminders is not None and await reminders.handle(ctx, text):
-        return True
+    if not skip_subhandlers:
+        from henu_plugin.qq_buttons import handle
+        if await handle(plugin, ctx):
+            return True
+        if await _handle_subhandlers(plugin, ctx, text):
+            return True
     command = menu_command(text)
     if not command:
         return False

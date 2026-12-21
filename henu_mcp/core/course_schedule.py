@@ -12,8 +12,6 @@ from typing import Any
 from urllib.parse import urljoin
 
 import requests
-from lxml import html
-from lxml.etree import ParserError
 
 from henu_mcp.core.cas_session import (
     CAS_COOKIE_NAMES,
@@ -21,8 +19,6 @@ from henu_mcp.core.cas_session import (
     extract_cas_cookies,
 )
 from henu_mcp.core.kingo_auth import AuthResult, KINGO_WARNING, login_via_kingo
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
 from henu_mcp.core.schedule_cleaner import clean_schedule_grid_file
 from henu_mcp.core.secure_storage import (
     load_encrypted_profile,
@@ -71,6 +67,9 @@ def save_json(path: Path, data: dict[str, Any]) -> None:
 
 def _visible_ids_text(markup: str) -> str:
     """Read error text without scripts, comments, or explicitly hidden widgets."""
+    from lxml import html
+    from lxml.etree import ParserError
+
     try:
         document = html.fromstring(markup)
     except (ParserError, ValueError):
@@ -79,7 +78,8 @@ def _visible_ids_text(markup: str) -> str:
         if not isinstance(element.tag, str):
             element.clear(keep_tail=True)
             continue
-        style = re.sub(r"\s+", "", element.get("style", "").lower())
+        raw_style = element.get("style")
+        style = "".join(raw_style.lower().split()) if raw_style else ""
         hidden = (
             element.tag.lower() in {"script", "style", "template", "noscript"}
             or "hidden" in element.attrib
@@ -193,13 +193,16 @@ class HenuXkClient:
         )
 
     def _encrypt_password(self, password: str, salt: str) -> str:
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
         random_prefix = self._random_string(64)
         iv_str = self._random_string(16)
-        text = random_prefix + password
-        key_bytes = salt.encode("utf-8")
-        iv_bytes = iv_str.encode("utf-8")
-        cipher = AES.new(key_bytes, AES.MODE_CBC, iv_bytes)
-        return base64.b64encode(cipher.encrypt(pad(text.encode("utf-8"), AES.block_size))).decode("utf-8")
+        text = (random_prefix + password).encode("utf-8")
+        padder = padding.PKCS7(128).padder()
+        padded = padder.update(text) + padder.finalize()
+        encryptor = Cipher(algorithms.AES(salt.encode("utf-8")), modes.CBC(iv_str.encode("utf-8"))).encryptor()
+        return base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode("utf-8")
 
     def _cas_auth_url(self) -> str:
         service_url = f"{self.base_url}/caslogin"

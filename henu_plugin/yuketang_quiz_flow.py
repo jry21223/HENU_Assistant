@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import weakref
 from typing import Any
 
 from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH, QUIZ_SELECTION_GUARD
@@ -16,8 +17,12 @@ class QuizFlow:
         self.key = f"user:{owner}:quiz_write_journal"
         locks = getattr(self.plugin, "_quiz_operation_locks", None)
         if locks is None:
-            locks = self.plugin._quiz_operation_locks = {}
-        self.lock = locks.setdefault(owner, asyncio.Lock())
+            locks = self.plugin._quiz_operation_locks = weakref.WeakValueDictionary()
+        lock = locks.get(owner)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[owner] = lock
+        self.lock = lock
 
     @staticmethod
     def failure(code: str, message: str) -> dict[str, Any]:

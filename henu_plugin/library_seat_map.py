@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import asyncio
 import base64
 import json
@@ -9,6 +10,10 @@ import re
 import secrets
 import shlex
 import time
+
+_SEAT_NO_RE = re.compile(r"[A-Za-z0-9_-]{1,16}")
+_SEAT_REPLY_RE = re.compile(r"选座\s*([A-Za-z0-9_-]{1,16})|([0-9]{1,16})")
+_CHOICE_NUM_RE = re.compile(r"[0-9]{1,3}")
 
 from henu_plugin.library_availability import campus_now, parse_window
 from henu_plugin.qq_cards import Card, card_chain, escape, scope
@@ -126,7 +131,7 @@ def selection_context(plugin, key):
     }, ensure_ascii=False)
 
 
-def _fetch_seats(cookies, area, target, start, end):
+def _fetch_seats(cookies, area, target, start, end, *, render_image: bool = True):
     import requests
     from urllib3.util import Timeout
     from campus_core import HenuCampusBot
@@ -214,29 +219,32 @@ def _fetch_seats(cookies, area, target, start, end):
             for r in rows
             if isinstance(r, dict)
         ]
+        safe_states = [seat_state(r) for r in safe]
+        state_counts = Counter(safe_states)
         free = [
             str(r["no"])
-            for r in safe
-            if seat_state(r) == "free"
-            and re.fullmatch(r"[A-Za-z0-9_-]{1,16}", str(r.get("no") or ""))
+            for r, st in zip(safe, safe_states)
+            if st == "free"
+            and _SEAT_NO_RE.fullmatch(str(r.get("no") or ""))
         ]
         image = None
-        try:
-            image = render_seat_map(
-                area["campus"] + " · " + str(space.get("name") or area["location"]),
-                target + " " + start + "–" + end,
-                safe,
-                campus_now().strftime("%H:%M:%S"),
-            )
-        except (ValueError, KeyError, TypeError, OSError):
-            pass
+        if render_image:
+            try:
+                image = render_seat_map(
+                    area["campus"] + " · " + str(space.get("name") or area["location"]),
+                    target + " " + start + "–" + end,
+                    safe,
+                    campus_now().strftime("%H:%M:%S"),
+                )
+            except (ValueError, KeyError, TypeError, OSError):
+                pass
         return {
             "success": True,
             "seats": free,
             "total_count": len(rows),
-            "reserved_count": sum(seat_state(r) == "reserved" for r in safe),
-            "in_use_count": sum(seat_state(r) == "in_use" for r in safe),
-            "unknown_count": sum(seat_state(r) == "unknown" for r in safe),
+            "reserved_count": state_counts["reserved"],
+            "in_use_count": state_counts["in_use"],
+            "unknown_count": state_counts["unknown"],
             "image": base64.b64encode(image).decode() if image else None,
             "windows": windows[:20],
         }
@@ -246,11 +254,11 @@ def _fetch_seats(cookies, area, target, start, end):
         bot.session.close()
 
 
-async def query_seats(plugin, sender, area, target="", start="", end=""):
+async def query_seats(plugin, sender, area, target="", start="", end="", *, render_image: bool = True):
     from henu_plugin.storage_adapter import PluginStorageAdapter
 
     async with _QUERY_SLOTS:
-        adapter = PluginStorageAdapter(plugin, sender)
+        adapter = PluginStorageAdapter(plugin, sender, read_only=True, keys=("profile", "library_cookie"))
         worker = None
         try:
             paths = await adapter.load_all()
@@ -264,7 +272,7 @@ async def query_seats(plugin, sender, area, target="", start="", end=""):
             ):
                 return {"success": False}
             worker = asyncio.create_task(
-                asyncio.to_thread(_fetch_seats, cookies, area, target, start, end)
+                asyncio.to_thread(_fetch_seats, cookies, area, target, start, end, render_image=render_image)
             )
             try:
                 return await asyncio.shield(worker)
@@ -405,7 +413,7 @@ async def preview(plugin, ctx, state, seat):
         tuple(state["window"]),
         state["version"],
     )
-    result = await query_seats(plugin, ctx.event.sender_id, area, *window)
+    result = await query_seats(plugin, ctx.event.sender_id, area, *window, render_image=False)
     if (
         states(plugin).get(key) is not state
         or state["version"] != generation
@@ -598,7 +606,12 @@ async def handle_library_text(plugin, ctx, text):
     chain = getattr(getattr(ctx.event, "message_chain", None), "root", [])
     if not chain or any(not isinstance(part, (Plain, At, Source)) for part in chain):
         return False
-    if not getattr(plugin, "_library_maps", None):
+    maps = getattr(plugin, "_library_maps", None)
+    if not maps:
+        return False
+    kind = getattr(getattr(ctx.event, "launcher_type", ""), "value", getattr(ctx.event, "launcher_type", ""))
+    sender = str(getattr(ctx.event, "sender_id", "") or "").strip()
+    if kind != "person" or not sender or not any(k[1] == "person" and k[3] == sender for k in maps):
         return False
     key = await owner(ctx)
     state = states(plugin).get(key)
@@ -607,14 +620,14 @@ async def handle_library_text(plugin, ctx, text):
     window = parse_window(text, campus_now()) if state["stage"] == "window" else None
     text = text.strip()
     seat = (
-        re.fullmatch(r"选座\s*([A-Za-z0-9_-]{1,16})|([0-9]{1,16})", text)
+        _SEAT_REPLY_RE.fullmatch(text)
         if state["stage"] == "seats"
         else None
     )
     refresh = text == "刷新座位" and state["stage"] == "seats"
     choices = state.get("choices", []) if state["stage"] != "preview" else []
     selected = None
-    if re.fullmatch(r"[0-9]{1,3}", text) and 1 <= int(text) <= len(choices):
+    if _CHOICE_NUM_RE.fullmatch(text) and 1 <= int(text) <= len(choices):
         selected = choices[int(text) - 1][1]
     else:
         for label, payload in choices:

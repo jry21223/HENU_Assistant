@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 import secrets
 import sqlite3
+import threading
 import time
 from uuid import UUID
 
@@ -191,6 +192,11 @@ def publication_receipt(arguments, response):
         return fallback
 
 
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: dict[str, float] = {}
+_SWEEP_INTERVAL_SECONDS = 60.0
+
+
 class FoodDrafts:
     def __init__(self):
         configured = os.environ.get("HENU_FOOD_DRAFT_DB")
@@ -199,19 +205,44 @@ class FoodDrafts:
             if configured
             else ENV_FILE.parent / ".food-drafts" / "drafts.sqlite3"
         )
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        os.fchmod(descriptor, 0o600)
-        os.close(descriptor)
+        self._db_key = str(self.path.resolve())
+        self._ensure_ready()
+
+    def _ensure_ready(self) -> None:
+        with _INIT_LOCK:
+            if self._db_key in _INITIALIZED_DBS and self.path.exists():
+                return
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            descriptor = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.fchmod(descriptor, 0o600)
+            os.close(descriptor)
+            with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS drafts (scope TEXT PRIMARY KEY, updated REAL, state TEXT)"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_drafts_updated ON drafts(updated)"
+                )
+            _INITIALIZED_DBS[self._db_key] = 0.0
 
     @contextmanager
     def _state(self, scope):
+        if not self.path.exists():
+            self._ensure_ready()
+        now = time.time()
+        should_sweep = False
+        with _INIT_LOCK:
+            last_sweep = _INITIALIZED_DBS.get(self._db_key, 0.0)
+            if now - last_sweep >= _SWEEP_INTERVAL_SECONDS:
+                _INITIALIZED_DBS[self._db_key] = now
+                should_sweep = True
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS drafts (scope TEXT PRIMARY KEY, updated REAL, state TEXT)"
-            )
+            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM drafts WHERE updated < ?", (time.time() - 86400,))
+            if should_sweep:
+                db.execute("DELETE FROM drafts WHERE updated < ?", (now - 86400,))
             row = db.execute(
                 "SELECT state FROM drafts WHERE scope = ?", (scope,)
             ).fetchone()

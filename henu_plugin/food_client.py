@@ -14,11 +14,7 @@ import shlex
 import time
 from urllib.parse import urlsplit
 
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
-from mcp.shared._httpx_utils import create_mcp_http_client
-
-from henu_plugin.kit_client import ENV_FILE
+from henu_plugin.kit_client import ENV_FILE, read_env_file
 
 
 @dataclass(frozen=True)
@@ -34,15 +30,7 @@ def food_settings() -> FoodSettings:
         "HENU_FOOD_MCP_ACCESS_TOKEN",
         "HENU_FOOD_CONTEXT_SECRET",
     }
-    values = {}
-    try:
-        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            key, sep, raw = line.partition("=")
-            if sep and key.strip() in keys:
-                parts = shlex.split(raw, comments=True)
-                values[key.strip()] = parts[0] if parts else ""
-    except FileNotFoundError:
-        pass
+    values = read_env_file(ENV_FILE, keys)
     values = {key: os.environ.get(key, values.get(key, "")).strip() for key in keys}
     url = values["HENU_FOOD_MCP_URL"] or "https://henukit.cn/mcp/food"
     parsed = urlsplit(url)
@@ -129,6 +117,10 @@ async def call_food(
 async def _call_food(
     settings: FoodSettings, tool: str, arguments: dict, meta: dict | None
 ) -> dict:
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.shared._httpx_utils import create_mcp_http_client
+
     # Use the SDK's native client for both MCP 1.x/httpx and 2.x/httpx2.
     # Its default follows redirects; keep credentials on the configured origin.
     async with create_mcp_http_client(

@@ -11,11 +11,10 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-import httpx
-from Crypto.Cipher import DES3
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+if TYPE_CHECKING:
+    import httpx
 
 AUTH_ROOT = "https://app.17wanxiao.com/campus/"
 CHANGE_KEY_URL = AUTH_ROOT + "cam_iface46/exchangeSecretkey.action"
@@ -46,21 +45,33 @@ def _android_b64(data: bytes) -> str:
 
 def _des(data: bytes, key: str, *, decrypt: bool = False) -> bytes:
     """DESede/CBC 加 PKCS5 填充，对应 Java 的 PKCS5Padding。"""
-    cipher = DES3.new(key.encode("utf-8")[:24], DES3.MODE_CBC, IV)
+    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+    try:
+        from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+    except ImportError:
+        from cryptography.hazmat.primitives.ciphers.algorithms import TripleDES
+
+    cipher = Cipher(TripleDES(key.encode("utf-8")[:24]), modes.CBC(IV))
     if decrypt:
         if not data:
             raise ValueError("empty ciphertext")
-        padded = cipher.decrypt(data)
+        decryptor = cipher.decryptor()
+        padded = decryptor.update(data) + decryptor.finalize()
         pad = padded[-1]
         if not 1 <= pad <= 8 or pad > len(padded):
             raise ValueError("invalid PKCS5 padding")
         return padded[:-pad]
     pad = 8 - len(data) % 8
-    return cipher.encrypt(data + bytes([pad]) * pad)
+    encryptor = cipher.encryptor()
+    return encryptor.update(data + bytes([pad]) * pad) + encryptor.finalize()
 
 
 def exchange_secret(http: httpx.Client, *, root: str = AUTH_ROOT) -> CampusSession:
     """RSA-1024 交换：上传公钥，取回 3DES 密钥与会话号。"""
+    import httpx
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
     public_der = private_key.public_key().public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -113,6 +124,8 @@ def _open(response: httpx.Response, session: CampusSession) -> dict:
 
 
 def _post_login(http: httpx.Client, session: CampusSession, inner: dict, *, root: str = AUTH_ROOT) -> dict:
+    import httpx
+
     body, sign = _envelope(inner, session)
     try:
         response = http.post(root + "cam_iface46/loginnew.action", content=body,
@@ -125,6 +138,8 @@ def _post_login(http: httpx.Client, session: CampusSession, inner: dict, *, root
 def _post_enveloped(http: httpx.Client, session: CampusSession, method: str, inner: dict,
                     *, root: str = AUTH_ROOT) -> dict:
     """同封装的其他登录前接口；成功返回外层 JSON，data 已解密为 data_plain。"""
+    import httpx
+
     body, sign = _envelope(inner, session)
     try:
         response = http.post(root + method, content=body,

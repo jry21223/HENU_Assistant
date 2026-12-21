@@ -56,20 +56,19 @@ class BookingSchool(School):
         if parsed.path == "/v4/space/pick":
             self.on_preflight()
         if parsed.path == "/v4/space/confirm":
-            from Crypto.Cipher import AES
-            from Crypto.Util.Padding import unpad
+            from cryptography.hazmat.primitives import padding as sym_padding
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
             assert kwargs["allow_redirects"] is False
             payload = kwargs["json"]
             if "aesjson" in payload:
-                payload = json.loads(
-                    unpad(
-                        AES.new(
-                            b"2026103003016202", AES.MODE_CBC, b"ZZWBKJ_ZHIHUAWEI"
-                        ).decrypt(base64.b64decode(payload["aesjson"])),
-                        16,
-                    )
-                )
+                decryptor = Cipher(
+                    algorithms.AES(b"2026103003016202"),
+                    modes.CBC(b"ZZWBKJ_ZHIHUAWEI"),
+                ).decryptor()
+                padded = decryptor.update(base64.b64decode(payload["aesjson"])) + decryptor.finalize()
+                unpadder = sym_padding.PKCS7(128).unpadder()
+                payload = json.loads(unpadder.update(padded) + unpadder.finalize())
             self.writes.append(payload)
             self.on_submit()
             if self.lose_receipt:

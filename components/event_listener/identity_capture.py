@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import re
 from typing import Any, Callable
@@ -118,11 +119,27 @@ class IdentityCaptureListener(EventListener):
     async def _persist_identity(self, ctx: context.EventContext) -> None:
         event = ctx.event
         launcher_type = self._normalize_launcher_type(getattr(event, "launcher_type", "") or "")
-        await ctx.set_query_var("henu_sender_id", str(getattr(event, "sender_id", "") or ""))
-        await ctx.set_query_var("henu_launcher_id", str(getattr(event, "launcher_id", "") or ""))
+        sender_id = str(getattr(event, "sender_id", "") or "")
+        launcher_id = str(getattr(event, "launcher_id", "") or "")
+        query_id = getattr(ctx, "query_id", None)
+        cache = getattr(self, "_persisted_identity_queries", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._persisted_identity_queries = cache
+        identity_sig = (sender_id, launcher_id, launcher_type)
+        if query_id and cache.get(query_id) == identity_sig:
+            cache.move_to_end(query_id)
+            return
+        await ctx.set_query_var("henu_sender_id", sender_id)
+        await ctx.set_query_var("henu_launcher_id", launcher_id)
         await ctx.set_query_var("henu_launcher_type", launcher_type)
         await ctx.set_query_var("henu_sender_name", self._extract_sender_name(event))
         await self._prime_runtime_context_query_var(ctx)
+        if query_id:
+            cache[query_id] = identity_sig
+            cache.move_to_end(query_id)
+            while len(cache) > 256:
+                cache.popitem(last=False)
 
     async def _prime_runtime_context_query_var(self, ctx: context.EventContext) -> None:
         cached = await self._safe_get_query_var(ctx, "_henu_runtime_context")
