@@ -314,13 +314,18 @@ def query_free_classrooms(
     for bld in buildings_to_refresh:
         bld_campus = bld.get("campus_code", campus_code)
         bld_code = bld.get("building_code", "")
+        day_matrix_synced = getattr(client, "_day_matrix_synced", None)
+        sync_key = (term_code, bld_campus, bld_code)
+        already_synced_this_call = isinstance(day_matrix_synced, set) and sync_key in day_matrix_synced
 
         # 检查缓存是否有效
-        if not force_refresh and freshness not in ("live",):
+        if already_synced_this_call or (not force_refresh and freshness not in ("live",)):
             html_age = get_schedule_html_age(term_code, bld_campus, bld_code)
-            if html_age < ttl_seconds:
+            if already_synced_this_call or html_age < ttl_seconds:
                 parsed = load_parsed_schedule(term_code, bld_campus, bld_code)
                 if parsed:
+                    if already_synced_this_call:
+                        live_checked = True
                     if parsed.get("parse_errors"):
                         refresh_errors.append(f"{bld_campus}/{bld_code}: schedule parsing incomplete")
                     all_classrooms.extend(parsed.get("classrooms", []))
@@ -344,6 +349,8 @@ def query_free_classrooms(
             )
         else:
             live_checked = True
+            if isinstance(day_matrix_synced, set):
+                day_matrix_synced.add(sync_key)
             parsed = load_parsed_schedule(term_code, bld_campus, bld_code)
             if parsed:
                 if parsed.get("parse_errors"):
@@ -456,9 +463,12 @@ def query_free_classrooms(
     # Preserve the school's actual room coverage, independently of display
     # filters. A room absent from this inventory must never imply occupied.
     inventory = {str(room.get("room_name") or "") for room in all_classrooms} - {""}
-    unfiltered_free = {room["roomName"] for room in _compute_free_rooms(
-        all_classrooms, all_cells, week, day_of_week, period, campus_code, building_code
-    )}
+    if min_capacity == 0 and not keyword:
+        unfiltered_free = {room["roomName"] for room in free_rooms}
+    else:
+        unfiltered_free = {room["roomName"] for room in _compute_free_rooms(
+            all_classrooms, all_cells, week, day_of_week, period, campus_code, building_code
+        )}
     freshness_metadata["roomStates"] = {
         "complete": bool(inventory) and not refresh_errors,
         "scope": expected_query,
@@ -536,27 +546,16 @@ def _compute_free_rooms(
 
     排除在目标 (week, day_of_week, period) 有课程占用的教室。
     """
-    # 找出被占用的教室
+    # 找出被占用的教室（直接读取字段，避免为每个单元格分配 frozen dataclass）
     occupied_rooms: set[str] = set()
     for cell_dict in all_cells:
-        cell = ScheduleCell(
-            term_code=cell_dict.get("termCode", cell_dict.get("term_code", "")),
-            room_id=cell_dict.get("roomId", cell_dict.get("room_id", "")),
-            room_name=cell_dict.get("roomName", cell_dict.get("room_name", "")),
-            day_of_week=cell_dict.get("dayOfWeek", cell_dict.get("day_of_week", 0)),
-            period=cell_dict.get("period", 0),
-            week_bitmap=cell_dict.get("weeks", cell_dict.get("week_bitmap", [])),
-            week_expr=cell_dict.get("weekExpr", cell_dict.get("week_expr", "")),
-            section_text=cell_dict.get("sectionText", cell_dict.get("section_text", "")),
-            course_name=cell_dict.get("courseName", cell_dict.get("course_name", "")),
-            teacher_name=cell_dict.get("teacherName", cell_dict.get("teacher_name", "")),
-            class_name=cell_dict.get("className", cell_dict.get("class_name", "")),
-            student_count=cell_dict.get("studentCount", cell_dict.get("student_count", 0)),
-            department_name=cell_dict.get("departmentName", cell_dict.get("department_name", "")),
-            raw_text=cell_dict.get("rawText", cell_dict.get("raw_text", "")),
-        )
-        if cell.occupies(week, day_of_week, period):
-            occupied_rooms.add(cell.room_name)
+        if cell_dict.get("dayOfWeek", cell_dict.get("day_of_week", 0)) != day_of_week:
+            continue
+        if cell_dict.get("period", 0) != period:
+            continue
+        weeks = cell_dict.get("weeks", cell_dict.get("week_bitmap", ()))
+        if week in weeks:
+            occupied_rooms.add(cell_dict.get("roomName", cell_dict.get("room_name", "")))
 
     # 从所有教室中排除被占用的
     free: list[dict[str, Any]] = []
@@ -733,7 +732,8 @@ def _enrich_rooms_with_resource_id(
     通过 resource_registry.ensure_classroom_resource 自动创建/获取 resource_id。
     """
     try:
-        from ..resource_registry import ensure_classroom_resource
+        from ..resource_registry import build_resource_id
+        from ..resource_registry.registry import ensure_classroom_resources
     except ImportError:
         # resource_registry 不可用时不报错
         for room in rooms:
@@ -745,6 +745,7 @@ def _enrich_rooms_with_resource_id(
                 room["buildingName"] = building_map[rb]
         return
 
+    pending: list[tuple[dict[str, Any], dict[str, Any], str]] = []
     for room in rooms:
         rc = room.get("campusCode", default_campus_code)
         rb = room.get("buildingCode", default_building_code)
@@ -756,24 +757,36 @@ def _enrich_rooms_with_resource_id(
         if not room.get("buildingName") and rb in building_map:
             room["buildingName"] = building_map[rb]
 
-        # 获取或创建 resource_id
         if rc and rb and room_name and room.get('roomId'):
-            try:
-                record = ensure_classroom_resource(
-                    campus_code=rc,
-                    campus_name=campus_map.get(rc, rc),
-                    building_code=rb,
-                    building_name=building_map.get(rb, rb),
-                    room_id=room['roomId'],
-                    room_name=room_name,
-                    capacity=room.get("capacity", 0),
-                    type_name=room.get("typeName", ""),
-                )
-                room["resourceId"] = record.resource_id
-                room["canonicalName"] = record.canonical_name
-                room["aliases"] = record.aliases
-                room["location"] = record.location
-                room["sourceMapping"] = record.source
-            except Exception:
-                # resource_registry 写入失败时不阻塞查询
-                pass
+            rid = build_resource_id("classroom", campus_code=rc, building_code=rb, room_id=room['roomId'])
+            pending.append((
+                room,
+                {
+                    "campus_code": rc,
+                    "campus_name": campus_map.get(rc, rc),
+                    "building_code": rb,
+                    "building_name": building_map.get(rb, rb),
+                    "room_id": room['roomId'],
+                    "room_name": room_name,
+                    "capacity": room.get("capacity", 0),
+                    "type_name": room.get("typeName", ""),
+                },
+                rid,
+            ))
+
+    if not pending:
+        return
+    try:
+        records = ensure_classroom_resources([item for _, item, _ in pending])
+    except Exception:
+        # resource_registry 写入失败时不阻塞查询
+        return
+    for room, _, rid in pending:
+        record = records.get(rid)
+        if record is None:
+            continue
+        room["resourceId"] = record.resource_id
+        room["canonicalName"] = record.canonical_name
+        room["aliases"] = record.aliases
+        room["location"] = record.location
+        room["sourceMapping"] = record.source

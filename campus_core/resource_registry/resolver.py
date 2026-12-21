@@ -56,67 +56,68 @@ def resolve_resource(
     seen_ids: set[str] = set()
 
     # ── 策略 1: 精确别名索引匹配 ──
-    from .storage import lookup_by_alias
+    from .storage import lookup_by_alias, registry_transaction
 
-    exact_ids = lookup_by_alias(normalized.lower())
-    for rid in exact_ids:
-        if rid in seen_ids:
-            continue
-        record = get_resource(rid)
-        if record:
-            if resource_type and record.resource_type != resource_type:
+    with registry_transaction():
+        exact_ids = lookup_by_alias(normalized.lower())
+        for rid in exact_ids:
+            if rid in seen_ids:
                 continue
-            if not matches_campus(record.location, campus_code):
-                continue
-            candidates.append(
-                ResolveCandidate(
-                    resource_id=rid,
-                    score=1.0,
-                    display_name=record.display_name,
-                    resource_type=record.resource_type,
-                    matched_alias=normalized,
+            record = get_resource(rid)
+            if record:
+                if resource_type and record.resource_type != resource_type:
+                    continue
+                if not matches_campus(record.location, campus_code):
+                    continue
+                candidates.append(
+                    ResolveCandidate(
+                        resource_id=rid,
+                        score=1.0,
+                        display_name=record.display_name,
+                        resource_type=record.resource_type,
+                        matched_alias=normalized,
+                    )
                 )
-            )
-            seen_ids.add(rid)
+                seen_ids.add(rid)
 
-    # ── 策略 2: 关键词模糊搜索 ──
-    if len(candidates) < limit:
-        fuzzy_results = search_resources(
-            query=normalized,
-            resource_type=resource_type,
-            campus_code=campus_code,
-            limit=limit - len(candidates),
-        )
-        for record in fuzzy_results:
-            if record.resource_id in seen_ids:
-                continue
-            score = _compute_match_score(normalized, record)
-            candidates.append(
-                ResolveCandidate(
-                    resource_id=record.resource_id,
-                    score=score,
-                    display_name=record.display_name,
-                    resource_type=record.resource_type,
-                    matched_alias=normalized,
+        # ── 策略 2: 关键词模糊搜索 ──
+        if len(candidates) < limit:
+            fuzzy_results = search_resources(
+                query=normalized,
+                resource_type=resource_type,
+                campus_code=campus_code,
+                limit=limit - len(candidates),
+            )
+            for record in fuzzy_results:
+                if record.resource_id in seen_ids:
+                    continue
+                score = _compute_match_score(normalized, record)
+                candidates.append(
+                    ResolveCandidate(
+                        resource_id=record.resource_id,
+                        score=score,
+                        display_name=record.display_name,
+                        resource_type=record.resource_type,
+                        matched_alias=normalized,
+                    )
                 )
-            )
-            seen_ids.add(record.resource_id)
+                seen_ids.add(record.resource_id)
 
-    # ── 策略 3: 拆解文本尝试匹配 ──
-    if len(candidates) < limit:
-        parsed_candidates = _parse_and_match(text, resource_type, campus_code, limit - len(candidates))
-        for c in parsed_candidates:
-            if c.resource_id not in seen_ids:
-                candidates.append(c)
-                seen_ids.add(c.resource_id)
+        # ── 策略 3: 拆解文本尝试匹配 ──
+        if len(candidates) < limit:
+            parsed_candidates = _parse_and_match(text, resource_type, campus_code, limit - len(candidates))
+            for c in parsed_candidates:
+                if c.resource_id not in seen_ids:
+                    candidates.append(c)
+                    seen_ids.add(c.resource_id)
 
-    # Text inference must never relax explicit type or campus filters.
-    candidates = [candidate for candidate in candidates
-                  if not resource_type or candidate.resource_type == resource_type]
-    if campus_code:
+        # Text inference must never relax explicit type or campus filters.
         candidates = [candidate for candidate in candidates
-                      if (record := get_resource(candidate.resource_id)) is not None
-                      and matches_campus(record.location, campus_code)]
+                      if not resource_type or candidate.resource_type == resource_type]
+        if campus_code:
+            candidates = [candidate for candidate in candidates
+                          if (record := get_resource(candidate.resource_id)) is not None
+                          and matches_campus(record.location, campus_code)]
 
     # 按 score 降序排序
     candidates.sort(key=lambda c: c.score, reverse=True)
@@ -130,11 +131,11 @@ def resolve_resource(
 
 def _compute_match_score(query: str, record: Any) -> float:
     """计算文本匹配分数（去空格后比较）。"""
-    q = re.sub(r"\s+", "", query.lower())
+    q = "".join(query.lower().split())
     score = 0.0
 
-    cn = re.sub(r"\s+", "", record.canonical_name.lower())
-    dn = re.sub(r"\s+", "", record.display_name.lower())
+    cn = "".join(record.canonical_name.lower().split())
+    dn = "".join(record.display_name.lower().split())
 
     # 精确匹配 canonical_name
     if cn == q:
@@ -152,7 +153,7 @@ def _compute_match_score(query: str, record: Any) -> float:
 
     # 别名匹配（去空格，双向）
     for alias in record.aliases:
-        a = re.sub(r"\s+", "", alias.lower())
+        a = "".join(alias.lower().split())
         if not a or len(a) < 2:
             continue
         if q == a:

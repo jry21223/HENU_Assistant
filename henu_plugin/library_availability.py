@@ -11,8 +11,12 @@ import time
 from zoneinfo import ZoneInfo
 
 from henu_plugin.qq_cards import Card, card_chain, escape
+from campus_core.locations import library_region_metadata
 
 ZONE = ZoneInfo('Asia/Shanghai')
+_WINDOW_RE = re.compile(r'(今天|明天|\d{4}-\d{2}-\d{2})\s*(\d{1,2}:\d{2})\s*[-–—至到]\s*(\d{1,2}:\d{2})')
+_WINDOW_LOOSE_RE = re.compile(r'(今天|明天|\d{4}-\d{2}-\d{2})\s*\d{1,2}:\d{2}\s*[-–—至到]\s*\d{1,2}:\d{2}')
+_PAREN_TRANS = str.maketrans('()', '（）')
 MAX_REGIONS = 64
 WORKERS = 4
 QUERY_BUDGET = 12
@@ -28,7 +32,7 @@ def campus_now():
 
 
 def parse_window(text, now):
-    match = re.fullmatch(r'(今天|明天|\d{4}-\d{2}-\d{2})\s*(\d{1,2}:\d{2})\s*[-–—至到]\s*(\d{1,2}:\d{2})', text.strip())
+    match = _WINDOW_RE.fullmatch(text.strip())
     if not match:
         return None
     day, start, end = match.groups()
@@ -57,7 +61,6 @@ def region_counts(rows):
         seen.add((identity, name))
         free, total = row.get('free_num'), row.get('total_num')
         known = type(free) is int and type(total) is int and 0 <= free <= total
-        from campus_core.locations import library_region_metadata
         result.append({'location': name, **library_region_metadata(row), 'area_id': identity,
                        'available_count': free if known else None})
     return result
@@ -112,10 +115,23 @@ def _fetch(cookies, target, start, end):
         for row in rows:
             row['available_count'] = None
 
+        thread_local = threading.local()
+        pool_sessions = []
+        pool_lock = threading.Lock()
+
+        def worker_bot():
+            value = getattr(thread_local, 'bot', None)
+            if value is None:
+                value = bot()
+                thread_local.bot = value
+                with pool_lock:
+                    pool_sessions.append(value.session)
+            return value
+
         def count(row):
             if not row['area_id'] or time.monotonic() >= deadline:
                 return None
-            client = bot()
+            client = worker_bot()
             try:
                 space = client._get_space_map(row['area_id'])
                 if time.monotonic() >= deadline:
@@ -143,8 +159,6 @@ def _fetch(cookies, target, start, end):
                 return sum(1 for seat in seats if isinstance(seat, dict) and client._seat_status(seat) == '1')
             except Exception:
                 return None
-            finally:
-                client.session.close()
 
         remaining = iter(rows)
         active = {}
@@ -179,12 +193,20 @@ def _fetch(cookies, target, start, end):
         finally:
             for future in active:
                 future.cancel()
+            with pool_lock:
+                to_close = list(pool_sessions)
+                pool_sessions.clear()
+            for session in to_close:
+                try:
+                    session.close()
+                except Exception:
+                    pass
     return {'success': True, 'date': target, 'start': start, 'end': end, 'locations': rows}
 
 
 async def _query_cached(plugin, sender, target, start, end):
     from henu_plugin.storage_adapter import PluginStorageAdapter
-    adapter = PluginStorageAdapter(plugin, sender)
+    adapter = PluginStorageAdapter(plugin, sender, read_only=True, keys=("profile", "library_cookie"))
     worker = None
     try:
         paths = await adapter.load_all()
@@ -262,7 +284,7 @@ def availability_card(result, *, campus='', target='', start='', end=''):
         for row in groups[name]:
             value = row.get('available_count')
             label = f'剩余 {value} 座' if type(value) is int and value >= 0 else '余座未知'
-            location = str(row.get('location') or '未命名区域').translate(str.maketrans('()', '（）'))
+            location = str(row.get('location') or '未命名区域').translate(_PAREN_TRANS)
             lines.append(escape(location, 100) + ' · ' + label)
     if not rows:
         lines.append('图书馆没有返回区域列表，请稍后再试。')
@@ -281,9 +303,12 @@ def availability_card(result, *, campus='', target='', start='', end=''):
 
 async def handle_library_availability(plugin, ctx, text):
     initial = text == '图书馆座位'
-    window = parse_window(text, campus_now())
+    stripped = text.strip()
     state = getattr(plugin, '_library_availability_pending', {})
     if not initial and not state:
+        return False
+    window = parse_window(stripped, campus_now())
+    if not initial and not window and not _WINDOW_LOOSE_RE.fullmatch(stripped):
         return False
     if getattr(ctx, 'is_prevent_postorder', False):
         return True
@@ -292,13 +317,15 @@ async def handle_library_availability(plugin, ctx, text):
     launcher = str(getattr(ctx.event, 'launcher_id', '') or '').strip()
     if kind not in {'person', 'group'} or not sender or not launcher:
         return False
+    if not initial and not any(k[3] == sender for k in state):
+        return False
     bot = str(await ctx.get_bot_uuid() or '')
     if not bot:
         return False
     key = (bot, kind, launcher, sender)
     state = {k: v for k, v in state.items() if v > time.monotonic()}
     plugin._library_availability_pending = state
-    if not initial and (key not in state or (not window and not re.fullmatch(r'(今天|明天|\d{4}-\d{2}-\d{2})\s*\d{1,2}:\d{2}\s*[-–—至到]\s*\d{1,2}:\d{2}', text.strip()))):
+    if not initial and key not in state:
         return False
     ctx.prevent_default()
     ctx.prevent_postorder()

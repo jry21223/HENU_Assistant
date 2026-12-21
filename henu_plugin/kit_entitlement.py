@@ -14,22 +14,16 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import requests
-from henu_plugin.kit_client import ENV_FILE, KitError
+from henu_plugin.kit_client import ENV_FILE, KitError, _pooled_session, read_env_file
+
+_ORIG_GET = requests.get
 
 PATH = "/api/v1/bot/membership-entitlement"
 
 
 def entitlement_settings():
     fields = ("URL", "CLIENT_ID", "KEY_ID", "SECRET")
-    values = {}
-    try:
-        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            key, sep, value = line.partition("=")
-            if sep and key.strip().startswith("HENU_KIT_ENTITLEMENT_"):
-                parts = shlex.split(value, comments=True)
-                values[key.strip()] = parts[0] if parts else ""
-    except FileNotFoundError:
-        pass
+    values = read_env_file(ENV_FILE, {"HENU_KIT_ENTITLEMENT_" + field for field in fields})
     settings = {
         field.lower(): os.environ.get(
             "HENU_KIT_ENTITLEMENT_" + field,
@@ -72,7 +66,8 @@ def membership_request(settings, uid):
         .rstrip("=")
     )
     try:
-        with requests.get(
+        getter = _pooled_session().get if requests.get is _ORIG_GET else requests.get
+        with getter(
             settings["url"] + PATH,
             timeout=(3, 8),
             stream=True,

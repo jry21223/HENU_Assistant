@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 from urllib.parse import urljoin
@@ -20,6 +21,9 @@ from .models import Building, Campus, Classroom, RoomType, Term
 _DROPLIST_URL = "/frame/droplist/getDropLists.action"
 _CLASSROOM_LIST_URL = "/taglib/CombBoxServlet.jsp"
 _SCHEDULE_HTML_URL = "/kbbp/dykb.GS1.jsp"
+_DROPLIST_ARRAY_RE = re.compile(r"\[.*\]", re.S)
+_CAP_RE = re.compile(r"\[(\d+)\]")
+_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
 
 
 def _decode_text(resp: requests.Response) -> str:
@@ -40,20 +44,18 @@ def _parse_droplist_json(text: str) -> list[dict[str, str]]:
     """
     text = text.strip()
     # 尝试直接解析 JSON
-    import json as _json
-
     if text.startswith("["):
         try:
-            return _json.loads(text)
-        except _json.JSONDecodeError:
+            return json.loads(text)
+        except json.JSONDecodeError:
             pass
 
     # 尝试从 HTML 中提取 JSON
-    match = re.search(r"\[.*\]", text, re.S)
+    match = _DROPLIST_ARRAY_RE.search(text)
     if match:
         try:
-            return _json.loads(match.group(0))
-        except _json.JSONDecodeError:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
             pass
 
     return []
@@ -95,11 +97,11 @@ def _parse_classroom_xml(xml_text: str) -> list[dict[str, str]]:
         # 从 name 中解析容量和类型
         capacity = 0
         type_name = ""
-        cap_match = re.search(r"\[(\d+)\]", name_text)
+        cap_match = _CAP_RE.search(name_text)
         if cap_match:
             capacity = int(cap_match.group(1))
         # 第二个方括号是类型
-        type_matches = re.findall(r"\[([^\]]+)\]", name_text)
+        type_matches = _BRACKET_RE.findall(name_text)
         if len(type_matches) >= 2:
             type_name = type_matches[1]
 
@@ -132,6 +134,8 @@ class EmptyClassroomClient:
         self._client = xk_client
         self._session: requests.Session = xk_client.session
         self._base_url: str = xk_client.base_url
+        self._campuses_cache: list[Campus] | None = None
+        self._buildings_cache: dict[str, list[Building]] = {}
 
     # ── 低级 HTTP 方法 ──────────────────────────────────────
 
@@ -219,20 +223,27 @@ class EmptyClassroomClient:
 
     def fetch_campuses(self) -> list[Campus]:
         """获取校区列表。"""
+        if self._campuses_cache is not None:
+            return list(self._campuses_cache)
         items = self._droplist("MsSchoolArea")
-        return [
+        campuses = [
             Campus(campus_code=item.get("code", ""), campus_name=item.get("name", ""))
             for item in items
             if item.get("code") and item.get("name")
         ]
+        if campuses:
+            self._campuses_cache = campuses
+        return list(campuses)
 
     # ── 楼房 ────────────────────────────────────────────────
 
     def fetch_buildings(self, campus_code: str) -> list[Building]:
         """获取指定校区下的楼房列表。"""
+        if campus_code in self._buildings_cache:
+            return list(self._buildings_cache[campus_code])
         param_value = f"ssxq={campus_code}"
         items = self._droplist("MsSchoolArea_LF", param_value)
-        return [
+        buildings = [
             Building(
                 building_code=item.get("code", ""),
                 building_name=item.get("name", ""),
@@ -241,6 +252,9 @@ class EmptyClassroomClient:
             for item in items
             if item.get("code") and item.get("name")
         ]
+        if buildings:
+            self._buildings_cache[campus_code] = buildings
+        return list(buildings)
 
     # ── 教室类型 ────────────────────────────────────────────
 

@@ -12,7 +12,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
-from mcp.server.fastmcp import FastMCP
 
 from henu_mcp.core.cas_session import (
     extract_cas_cookies as _extract_ids_cas_cookies,
@@ -65,7 +64,35 @@ from henu_mcp.core.secure_storage import (
     save_encrypted_profile,
 )
 
-mcp = FastMCP("henu-campus-unified")
+_MCP_TOOL_FUNCS: list[Any] = []
+_MCP_INSTANCE: Any = None
+
+
+def _mcp_tool():
+    def decorate(fn):
+        _MCP_TOOL_FUNCS.append(fn)
+        return fn
+    return decorate
+
+
+def _get_mcp():
+    global _MCP_INSTANCE
+    if _MCP_INSTANCE is None:
+        from mcp.server.fastmcp import FastMCP
+
+        instance = FastMCP("henu-campus-unified")
+        for fn in _MCP_TOOL_FUNCS:
+            instance.tool()(fn)
+        _MCP_INSTANCE = instance
+    return _MCP_INSTANCE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "mcp":
+        return _get_mcp()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 BASE_DIR = Path(__file__).resolve().parents[2]
 PERIOD_TIME_FILE = BASE_DIR / "period_time_config.json"
 PERIOD_CALIBRATION_STATE_FILE = BASE_DIR / "period_time_calibration_state.json"
@@ -146,35 +173,49 @@ def _now_dt(timezone: str = "Asia/Shanghai") -> datetime:
         return datetime.now(ZoneInfo("Asia/Shanghai"))
 
 
+_PERIOD_TIMES_CACHE: tuple[str, int, int, dict[str, dict[str, str]]] | None = None
+
+
 def _load_period_times() -> dict[str, dict[str, str]]:
-    if PERIOD_TIME_FILE.exists():
-        try:
-            data = json.loads(PERIOD_TIME_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                cleaned: dict[str, dict[str, str]] = {}
-                for k, v in data.items():
-                    if not isinstance(v, dict):
-                        continue
-                    start = str(v.get("start", "")).strip()
-                    end = str(v.get("end", "")).strip()
-                    if _is_hhmm(start) and _is_hhmm(end):
-                        cleaned[str(k)] = {"start": start, "end": end}
-                if cleaned:
-                    normalized, meta = _normalize_teaching_period_times(cleaned)
-                    if normalized and normalized != cleaned and meta.get("removed_midday_count", 0) > 0:
-                        _save_period_times(normalized)
-                    return normalized or cleaned
-        except Exception:
-            pass
+    global _PERIOD_TIMES_CACHE
+    try:
+        st = PERIOD_TIME_FILE.stat()
+        key = str(PERIOD_TIME_FILE.resolve())
+        cached = _PERIOD_TIMES_CACHE
+        if cached is not None and cached[0] == key and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return {k: dict(v) for k, v in cached[3].items()}
+        data = json.loads(PERIOD_TIME_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            cleaned: dict[str, dict[str, str]] = {}
+            for k, v in data.items():
+                if not isinstance(v, dict):
+                    continue
+                start = str(v.get("start", "")).strip()
+                end = str(v.get("end", "")).strip()
+                if _is_hhmm(start) and _is_hhmm(end):
+                    cleaned[str(k)] = {"start": start, "end": end}
+            if cleaned:
+                normalized, meta = _normalize_teaching_period_times(cleaned)
+                result = normalized or cleaned
+                if normalized and normalized != cleaned and meta.get("removed_midday_count", 0) > 0:
+                    _save_period_times(normalized)
+                    st = PERIOD_TIME_FILE.stat()
+                _PERIOD_TIMES_CACHE = (key, st.st_mtime_ns, st.st_size, result)
+                return {k: dict(v) for k, v in result.items()}
+    except Exception:
+        pass
 
     PERIOD_TIME_FILE.write_text(
         json.dumps(DEFAULT_PERIOD_TIMES, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    return dict(DEFAULT_PERIOD_TIMES)
+    _PERIOD_TIMES_CACHE = None
+    return {k: dict(v) for k, v in DEFAULT_PERIOD_TIMES.items()}
 
 
 def _save_period_times(period_times: dict[str, dict[str, str]]) -> None:
+    global _PERIOD_TIMES_CACHE
+    _PERIOD_TIMES_CACHE = None
     PERIOD_TIME_FILE.write_text(
         json.dumps(period_times, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -299,7 +340,10 @@ def _fetch_timetable_text_candidates(sid: str, pwd: str) -> list[tuple[str, str]
                     for ref in referers:
                         try:
                             page = client.fetch_page(u, referer=ref or None)
-                            candidates.append((str(page.get("final_url", u)), str(page.get("text", ""))))
+                            text = str(page.get("text", ""))
+                            candidates.append((str(page.get("final_url", u)), text))
+                            if len(_extract_period_times_from_text(text)) >= 10:
+                                return candidates
                         except Exception:
                             continue
         except Exception:
@@ -308,31 +352,34 @@ def _fetch_timetable_text_candidates(sid: str, pwd: str) -> list[tuple[str, str]
     # 2) 用公开登录页会话尝试
     try:
         cas_auth_url = "https://ids.henu.edu.cn/authserver/login?service=https://xk.henu.edu.cn/caslogin"
-        session = requests.Session()
-        session.trust_env = False
-        session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            }
-        )
-        session.get(cas_auth_url, timeout=20)
-        for u in urls:
-            try:
-                resp = session.get(
-                    u,
-                    headers={"Referer": cas_auth_url},
-                    allow_redirects=True,
-                    timeout=20,
-                )
-                candidates.append((str(resp.url), _decode_resp_text(resp)))
-            except Exception:
-                continue
+        with requests.Session() as session:
+            session.trust_env = False
+            session.headers.update(
+                {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                }
+            )
+            session.get(cas_auth_url, timeout=20)
+            for u in urls:
+                try:
+                    resp = session.get(
+                        u,
+                        headers={"Referer": cas_auth_url},
+                        allow_redirects=True,
+                        timeout=20,
+                    )
+                    text = _decode_resp_text(resp)
+                    candidates.append((str(resp.url), text))
+                    if len(_extract_period_times_from_text(text)) >= 10:
+                        return candidates
+                except Exception:
+                    continue
     except Exception:
         pass
 
@@ -565,8 +612,9 @@ def _effective_profile() -> dict[str, Any]:
 
 
 def _mask_profile(profile: dict[str, Any]) -> dict[str, Any]:
-    location, seat_no = _resolve_library_defaults()
-    seminar_groups = _load_seminar_groups()
+    location, seat_no = _resolve_library_defaults(profile)
+    groups_raw = profile.get("seminar_groups") or {}
+    seminar_groups = groups_raw if isinstance(groups_raw, dict) else {}
     seminar_tasks = _load_seminar_signin_tasks()
     return {
         "student_id": str(profile.get("student_id", "") or ""),
@@ -604,8 +652,8 @@ def _save_profile_fields(fields: dict[str, Any]) -> None:
         save_encrypted_profile(PROFILE_FILE, profile)
 
 
-def _resolve_library_defaults() -> tuple[str, str]:
-    local_profile = _effective_profile()
+def _resolve_library_defaults(profile: dict[str, Any] | None = None) -> tuple[str, str]:
+    local_profile = _effective_profile() if profile is None else profile
     location = str(
         local_profile.get("library_location")
         or local_profile.get("location")
@@ -619,7 +667,7 @@ def _resolve_library_defaults() -> tuple[str, str]:
     return location, seat_no
 
 
-@mcp.tool()
+@_mcp_tool()
 def preferences_get() -> dict[str, Any]:
     """读取默认图书馆区域和座位，不返回凭据，不访问学校。"""
     with _PROFILE_WRITE_LOCK:
@@ -633,7 +681,7 @@ def preferences_get() -> dict[str, Any]:
         }
 
 
-@mcp.tool()
+@_mcp_tool()
 def preferences_set(
     library_location: str | None = None,
     library_seat_no: str | None = None,
@@ -674,7 +722,7 @@ def preferences_set(
         return _persist_library_preferences(profile, "偏好已保存")
 
 
-@mcp.tool()
+@_mcp_tool()
 def preferences_clear(keys: list[str]) -> dict[str, Any]:
     """显式清空选中的区域／座位偏好；不会清除凭据或授权任何预约。"""
     aliases = {"library_location": "location", "library_seat_no": "seat_no"}
@@ -1559,22 +1607,23 @@ def _save_library_cookies(cookies: dict[str, Any]) -> None:
 
 
 def _bound_student_id() -> str:
-    return str(_effective_profile().get("student_id") or "").strip()
+    return str(load_json(PROFILE_FILE).get("student_id") or "").strip()
 
 
-def _artifact_matches_bound_student(data: dict[str, Any]) -> bool:
-    subject = _bound_student_id()
-    return bool(subject and isinstance(data, dict)
-                and str(data.get("_subject_student_id") or "").strip() == subject)
+def _artifact_matches_bound_student(data: dict[str, Any], subject: str | None = None) -> bool:
+    expected = _bound_student_id() if subject is None else subject
+    return bool(expected and isinstance(data, dict)
+                and str(data.get("_subject_student_id") or "").strip() == expected)
 
 
-def _load_cas_cookies() -> dict[str, Any]:
+def _load_cas_cookies(*, bound_student_id: str | None = None, xk_data: dict[str, Any] | None = None) -> dict[str, Any]:
     """Load this user's IDS CAS cookie jar for cross-service login reuse."""
+    subject = _bound_student_id() if bound_student_id is None else bound_student_id
     cas_data = load_json(CAS_COOKIE_FILE)
-    xk_data = load_json(COOKIE_FILE)
+    loaded_xk = load_json(COOKIE_FILE) if xk_data is None else xk_data
     return _merge_cas_cookies(
-        xk_data if _artifact_matches_bound_student(xk_data) else {},
-        cas_data if _artifact_matches_bound_student(cas_data) else {},
+        loaded_xk if _artifact_matches_bound_student(loaded_xk, subject) else {},
+        cas_data if _artifact_matches_bound_student(cas_data, subject) else {},
     )
 
 
@@ -1587,10 +1636,11 @@ def _save_cas_cookies(cookies: dict[str, Any], subject_student_id: str = "") -> 
 
 
 def _load_xk_cookies() -> dict[str, Any]:
+    subject = _bound_student_id()
     data = load_json(COOKIE_FILE)
     return {
-        **(data if _artifact_matches_bound_student(data) else {}),
-        **_load_cas_cookies(),
+        **(data if _artifact_matches_bound_student(data, subject) else {}),
+        **_load_cas_cookies(bound_student_id=subject, xk_data=data),
     }
 
 
@@ -1878,11 +1928,6 @@ def _persist_account_binding(
     fields: dict[str, Any], cookies: dict[str, Any] | None
 ) -> bool:
     with _PROFILE_WRITE_LOCK:
-        output_files = [
-            path
-            for path in Path(OUTPUT_DIR).rglob("*")
-            if path.is_file() and not path.is_symlink()
-        ]
         artifact_files = (
             COOKIE_FILE,
             CAS_COOKIE_FILE,
@@ -1894,8 +1939,6 @@ def _persist_account_binding(
             for path in (
                 PROFILE_FILE,
                 *artifact_files,
-                SEMINAR_SIGNIN_TASK_FILE,
-                *output_files,
             )
         }
         try:
@@ -1906,6 +1949,13 @@ def _persist_account_binding(
             for path in artifact_files:
                 save_json(path, {})
             if changed:
+                output_files = [
+                    path
+                    for path in Path(OUTPUT_DIR).rglob("*")
+                    if path.is_file() and not path.is_symlink()
+                ]
+                for path in (SEMINAR_SIGNIN_TASK_FILE, *output_files):
+                    snapshot[path] = path.read_bytes() if path.exists() else None
                 for key in (
                     "library_location",
                     "library_seat_no",
@@ -2596,25 +2646,36 @@ def _seminar_rooms_impl(
     if not bot:
         return _library_login_failed({"rooms": []})
 
-    filters_result = bot.seminar_filter_options()
-    if not filters_result.get("success"):
-        _save_library_cookies(bot.get_cookies())
-        return {"success": False, "msg": filters_result.get("msg", "获取筛选项失败"), "rooms": []}
-
-    filters = filters_result.get("filters") or {}
     library_id_list = _parse_csv_text(library_ids)
     category_id_list = _parse_csv_text(category_ids)
     boutique_id_list = _parse_csv_text(boutique_ids)
     floor_id_list = _parse_csv_text(floor_ids)
-
-    if not library_id_list:
-        library_id_list = _resolve_option_ids_by_names(filters.get("premises") or [], _parse_csv_text(library_names))
-    if not category_id_list:
-        category_id_list = _resolve_option_ids_by_names(filters.get("category") or [], _parse_csv_text(category_names))
-    if not boutique_id_list:
-        boutique_id_list = _resolve_option_ids_by_names(filters.get("boutique") or [], _parse_csv_text(boutique_names))
-
+    library_name_list = _parse_csv_text(library_names)
+    category_name_list = _parse_csv_text(category_names)
+    boutique_name_list = _parse_csv_text(boutique_names)
     floor_name_list = _parse_csv_text(floor_names)
+
+    needs_filters = bool(
+        (not library_id_list and library_name_list)
+        or (not category_id_list and category_name_list)
+        or (not boutique_id_list and boutique_name_list)
+        or floor_name_list
+    )
+    filters: dict[str, Any] = {}
+    if needs_filters:
+        filters_result = bot.seminar_filter_options()
+        if not filters_result.get("success"):
+            _save_library_cookies(bot.get_cookies())
+            return {"success": False, "msg": filters_result.get("msg", "获取筛选项失败"), "rooms": []}
+        filters = filters_result.get("filters") or {}
+
+    if not library_id_list and library_name_list:
+        library_id_list = _resolve_option_ids_by_names(filters.get("premises") or [], library_name_list)
+    if not category_id_list and category_name_list:
+        category_id_list = _resolve_option_ids_by_names(filters.get("category") or [], category_name_list)
+    if not boutique_id_list and boutique_name_list:
+        boutique_id_list = _resolve_option_ids_by_names(filters.get("boutique") or [], boutique_name_list)
+
     resolved_floor_ids = _resolve_floor_ids(
         filters.get("storey") or [],
         floor_name_list,
@@ -3166,7 +3227,7 @@ def _course_monitor_run_impl(
 
 
 
-@mcp.tool()
+@_mcp_tool()
 def smart_course_selection(
     source_path: str = "",
     excel_path: str = "",
@@ -3218,7 +3279,7 @@ def smart_course_selection(
     )
 
 
-@mcp.tool()
+@_mcp_tool()
 def smart_course_select(
     excel_path: str,
     user_class: str,
@@ -3248,7 +3309,7 @@ def smart_course_select(
         top_k=top_k,
     )
 
-@mcp.tool()
+@_mcp_tool()
 def setup_account(
     student_id: str,
     password: str,
@@ -3302,7 +3363,7 @@ def setup_account(
     }
 
 
-@mcp.tool()
+@_mcp_tool()
 def sync_schedule(
     xn: str | None = None,
     xq: str | None = None,
@@ -3337,7 +3398,7 @@ def sync_schedule(
     return result
 
 
-@mcp.tool()
+@_mcp_tool()
 def library_query(
     view: str = "current",
     record_type: str = "1",
@@ -3388,13 +3449,14 @@ def _enrich_library_locations(locations: list[dict[str, Any]]) -> None:
     try:
         from campus_core.resource_registry import (
             build_resource_id,
-            upsert_resource,
+            upsert_resources,
             ResourceRecord,
         )
         from datetime import datetime
 
         library_id = "henu_library"
         now = datetime.now().isoformat()
+        records = []
 
         for loc in locations:
             area_id = str(loc.get("areaId", loc.get("area_id", loc.get("id", ""))))
@@ -3406,8 +3468,7 @@ def _enrich_library_locations(locations: list[dict[str, Any]]) -> None:
             loc["resourceId"] = rid
             loc["resourceType"] = "library_area"
 
-            # 增量 upsert
-            record = ResourceRecord(
+            records.append(ResourceRecord(
                 resource_id=rid,
                 resource_type="library_area",
                 display_name=f"图书馆 {area_name}",
@@ -3416,8 +3477,9 @@ def _enrich_library_locations(locations: list[dict[str, Any]]) -> None:
                 source={"system": "library", "source_id": area_id},
                 location={"libraryId": library_id, "areaId": area_id, "areaName": area_name},
                 updated_at=now,
-            )
-            upsert_resource(record)
+            ))
+        if records:
+            upsert_resources(records)
     except Exception:
         pass
 
@@ -3487,12 +3549,13 @@ def _enrich_seminar_resources(
     try:
         from campus_core.resource_registry import (
             build_resource_id,
-            upsert_resource,
+            upsert_resources,
             ResourceRecord,
         )
         from datetime import datetime
 
         now = datetime.now().isoformat()
+        records = []
 
         for cat in (categories or []):
             area_id = str(cat.get("id", cat.get("areaId", cat.get("area_id", ""))))
@@ -3505,7 +3568,7 @@ def _enrich_seminar_resources(
             cat["resourceType"] = "seminar_room"
 
             display = f"研讨室 {cat_name}" if cat_name else f"研讨室 {area_id}"
-            record = ResourceRecord(
+            records.append(ResourceRecord(
                 resource_id=rid,
                 resource_type="seminar_room",
                 display_name=display,
@@ -3515,8 +3578,7 @@ def _enrich_seminar_resources(
                 location={"areaId": area_id, "roomName": cat_name},
                 attributes={"category": cat_name},
                 updated_at=now,
-            )
-            upsert_resource(record)
+            ))
 
         for title in (titles or []):
             title_id = str(title.get("id", title.get("titleId", "")))
@@ -3529,7 +3591,7 @@ def _enrich_seminar_resources(
             title["resourceType"] = "seminar_room"
 
             display = f"研讨室 {title_name}" if title_name else f"研讨室 {title_id}"
-            record = ResourceRecord(
+            records.append(ResourceRecord(
                 resource_id=rid,
                 resource_type="seminar_room",
                 display_name=display,
@@ -3538,8 +3600,9 @@ def _enrich_seminar_resources(
                 source={"system": "seminar", "source_id": title_id},
                 location={"areaId": title_id, "roomName": title_name},
                 updated_at=now,
-            )
-            upsert_resource(record)
+            ))
+        if records:
+            upsert_resources(records)
     except Exception:
         pass
 
@@ -3560,7 +3623,7 @@ def _resolve_resource_id_to_params(resource_id: str) -> dict[str, str]:
     return {}
 
 
-@mcp.tool()
+@_mcp_tool()
 def library_reserve(
     location: str = "",
     seat_no: str = "",
@@ -3623,7 +3686,7 @@ def library_reserve(
     )
 
 
-@mcp.tool()
+@_mcp_tool()
 def library_auto_signin(record_id: str = "") -> dict[str, Any]:
     """
     【必须调用】图书馆自动签到 - 对当前预约执行真实签到操作
@@ -3640,7 +3703,7 @@ def library_auto_signin(record_id: str = "") -> dict[str, Any]:
     return _library_auto_signin_impl(record_id=record_id)
 
 
-@mcp.tool()
+@_mcp_tool()
 def library_cancel(record_id: str, record_type: str = "auto") -> dict[str, Any]:
     """
     【必须调用】取消图书馆预约 - 执行真实的取消操作
@@ -3658,7 +3721,7 @@ def library_cancel(record_id: str, record_type: str = "auto") -> dict[str, Any]:
     return _library_cancel_impl(record_id=record_id, record_type=record_type)
 
 
-@mcp.tool()
+@_mcp_tool()
 def course_selection_query(view: str = "status", xktype: str = "2") -> dict[str, Any]:
     """
     安全查询选课第一阶段状态。
@@ -3671,7 +3734,7 @@ def course_selection_query(view: str = "status", xktype: str = "2") -> dict[str,
     return _course_selection_status_impl(xktype=xktype)
 
 
-@mcp.tool()
+@_mcp_tool()
 def course_selection_plan(
     candidates_json: str,
     existing_schedule_json: str = "",
@@ -3694,7 +3757,7 @@ def course_selection_plan(
         return {"success": False, "msg": f"生成选课计划失败: {exc}"}
 
 
-@mcp.tool()
+@_mcp_tool()
 def course_selection_submit(payload_json: str = "") -> dict[str, Any]:
     """
     占位工具：当前版本不执行真实选课提交。
@@ -3702,7 +3765,7 @@ def course_selection_submit(payload_json: str = "") -> dict[str, Any]:
     return _course_selection_submit_not_implemented()
 
 
-@mcp.tool()
+@_mcp_tool()
 def course_monitor_config(config_json: str = "", merge: bool = True) -> dict[str, Any]:
     """
     查看或保存选课余量监控配置。
@@ -3712,7 +3775,7 @@ def course_monitor_config(config_json: str = "", merge: bool = True) -> dict[str
     return _course_monitor_config_impl(config_json=config_json, merge=merge)
 
 
-@mcp.tool()
+@_mcp_tool()
 def course_monitor_once(config_json: str = "", send_notifications: bool = True) -> dict[str, Any]:
     """
     执行一次只读选课余量检查。
@@ -3722,7 +3785,7 @@ def course_monitor_once(config_json: str = "", send_notifications: bool = True) 
     return _course_monitor_once_impl(config_json=config_json, send_notifications=send_notifications)
 
 
-@mcp.tool()
+@_mcp_tool()
 def course_monitor_run(
     config_json: str = "",
     max_checks: int = 1,
@@ -3745,7 +3808,7 @@ def course_monitor_run(
         return {"success": False, "msg": f"选课监控运行失败: {exc}"}
 
 
-@mcp.tool()
+@_mcp_tool()
 def course_monitor_notify_test(config_json: str = "") -> dict[str, Any]:
     """
     测试选课余量飞书通知。
@@ -3761,7 +3824,7 @@ def course_monitor_notify_test(config_json: str = "") -> dict[str, Any]:
         return {"success": False, "msg": f"测试通知失败: {exc}"}
 
 
-@mcp.tool()
+@_mcp_tool()
 def seminar_group(
     action: str = "list",
     group_name: str = "",
@@ -3786,7 +3849,7 @@ def seminar_group(
     return {"success": False, "msg": "action 仅支持 list/save/delete"}
 
 
-@mcp.tool()
+@_mcp_tool()
 def seminar_query(
     view: str = "rooms",
     target_date: str = "",
@@ -3858,7 +3921,7 @@ def seminar_query(
     return {"success": False, "msg": "view 仅支持 filters/rooms/detail/records/signin_tasks"}
 
 
-@mcp.tool()
+@_mcp_tool()
 def seminar_signin(record_id: str = "", auto_scan: bool = False) -> dict[str, Any]:
     """
     对研讨室预约执行签到。
@@ -3875,7 +3938,7 @@ def seminar_signin(record_id: str = "", auto_scan: bool = False) -> dict[str, An
     return _seminar_signin_impl(record_id=record_id)
 
 
-@mcp.tool()
+@_mcp_tool()
 def seminar_cancel(record_id: str) -> dict[str, Any]:
     """
     取消研讨室预约。
@@ -3886,7 +3949,7 @@ def seminar_cancel(record_id: str) -> dict[str, Any]:
     return _seminar_cancel_impl(record_id=record_id)
 
 
-@mcp.tool()
+@_mcp_tool()
 def seminar_reserve(
     area_id: str = "",
     target_date: str = "",
@@ -3941,7 +4004,7 @@ def seminar_reserve(
     )
 
 
-@mcp.tool()
+@_mcp_tool()
 def schedule_query(
     view: str = "current",
     timezone: str = "Asia/Shanghai",
@@ -3976,7 +4039,7 @@ def schedule_query(
     return {"success": False, "msg": "view 仅支持 current/day/week/full"}
 
 
-@mcp.tool()
+@_mcp_tool()
 def set_calibration_source(
     data: str,
     cookie: str,
@@ -4002,7 +4065,7 @@ def set_calibration_source(
     }
 
 
-@mcp.tool()
+@_mcp_tool()
 def system_status(timezone: str = "Asia/Shanghai") -> dict[str, Any]:
     """
     查看系统状态：账号、时间、节次配置、最近校准状态、输出文件。
@@ -4012,15 +4075,17 @@ def system_status(timezone: str = "Asia/Shanghai") -> dict[str, Any]:
     2) 在查询图书馆或研讨室预约前，也必须先调用本工具确认当前日期时间。
     3) 回复中的时间判断只允许基于本次返回的 `server_time`。
     """
+    profile = _effective_profile()
+    location, seat_no = _resolve_library_defaults(profile)
     return {
         "success": True,
         "server_time": get_server_time(timezone=timezone),
-        "account": show_account(),
+        "account": {"success": True, "account": _mask_profile(profile)},
         "auth": _saved_xk_auth_info(),
         "period_time_config": get_period_time_config(),
         "library_defaults": {
-            "location": _resolve_library_defaults()[0],
-            "seat_no": _resolve_library_defaults()[1],
+            "location": location,
+            "seat_no": seat_no,
         },
         "library_cookie_file": str(LIBRARY_COOKIE_FILE),
         "seminar_signin_tasks": _seminar_signin_tasks_impl(),
@@ -4030,7 +4095,7 @@ def system_status(timezone: str = "Asia/Shanghai") -> dict[str, Any]:
 
 # ==================== 河宝社区 MCP Tools ====================
 
-@mcp.tool()
+@_mcp_tool()
 def yunfz_leave_query(
     view: str = "list",
     leave_id: str = "",
@@ -4089,7 +4154,7 @@ def yunfz_leave_query(
     return {"success": False, "msg": "view 仅支持 list/detail/statistics", "records": []}
 
 
-@mcp.tool()
+@_mcp_tool()
 def yunfz_signin_query(
     view: str = "list",
     page: int = 1,
@@ -4136,7 +4201,7 @@ def yunfz_signin_query(
     return {"success": False, "msg": "view 仅支持 list/statistics", "records": []}
 
 
-@mcp.tool()
+@_mcp_tool()
 def yunfz_checksleep_query(
     view: str = "list",
     page: int = 1,
@@ -4183,7 +4248,7 @@ def yunfz_checksleep_query(
     return {"success": False, "msg": "view 仅支持 list/statistics", "records": []}
 
 
-@mcp.tool()
+@_mcp_tool()
 def yunfz_activity_query(
     view: str = "list",
     page: int = 1,
@@ -4230,7 +4295,7 @@ def yunfz_activity_query(
     return {"success": False, "msg": "view 仅支持 list/statistics", "records": []}
 
 
-@mcp.tool()
+@_mcp_tool()
 def yunfz_collection_query(
     view: str = "list",
     page: int = 1,
@@ -4385,7 +4450,7 @@ def _resolve_campus_and_building(
     }
 
 
-@mcp.tool()
+@_mcp_tool()
 def empty_classroom_query(
     view: str = "free",
     term_code: str = "",
@@ -4552,26 +4617,33 @@ def empty_classroom_query(
 
         periods_result: list[dict[str, Any]] = []
         period_name_map = {1: "第一大节", 2: "第二大节", 3: "第三大节", 4: "第四大节", 5: "第五大节"}
-        for p in (1, 2, 3, 4, 5):
-            result = query_free_classrooms(
-                client=client,
-                term_code=term_code,
-                week=week,
-                day_of_week=day_of_week,
-                period=p,
-                campus_code=campus_code,
-                building_code=building_code,
-                type_code=type_code,
-                min_capacity=min_capacity,
-                keyword=keyword,
-                freshness=freshness,
-                force_refresh=force_refresh,
-                ttl_seconds=ttl_seconds,
-                max_stale_seconds=max_stale_seconds,
-            )
-            slot = result.to_dict()
-            slot.update(period=p, periodName=period_name_map[p])
-            periods_result.append(slot)
+        use_sync_cache = EmptyClassroomClient is not None and isinstance(client, EmptyClassroomClient)
+        if use_sync_cache:
+            client._day_matrix_synced = set()
+        try:
+            for p in (1, 2, 3, 4, 5):
+                result = query_free_classrooms(
+                    client=client,
+                    term_code=term_code,
+                    week=week,
+                    day_of_week=day_of_week,
+                    period=p,
+                    campus_code=campus_code,
+                    building_code=building_code,
+                    type_code=type_code,
+                    min_capacity=min_capacity,
+                    keyword=keyword,
+                    freshness=freshness,
+                    force_refresh=force_refresh,
+                    ttl_seconds=ttl_seconds,
+                    max_stale_seconds=max_stale_seconds,
+                )
+                slot = result.to_dict()
+                slot.update(period=p, periodName=period_name_map[p])
+                periods_result.append(slot)
+        finally:
+            if use_sync_cache and hasattr(client, "_day_matrix_synced"):
+                delattr(client, "_day_matrix_synced")
 
         first_query = periods_result[0].get("query", {}) if periods_result else {}
         first_resolved = periods_result[0].get("resolved", {}) if periods_result else {}
@@ -4779,7 +4851,7 @@ def _empty_classroom_occupancy_query(
     }
 
 
-@mcp.tool()
+@_mcp_tool()
 def empty_classroom_sync(
     term_code: str = "",
     campus_code: str = "",
@@ -4843,7 +4915,7 @@ def empty_classroom_sync(
 # ── 全局资源编号映射 ──────────────────────────────────────
 
 
-@mcp.tool()
+@_mcp_tool()
 def resource_registry_query(
     view: str = "search",
     query: str = "",
@@ -4917,7 +4989,7 @@ def resource_registry_query(
     return {"success": False, "msg": f"不支持的 view: {view}，支持 search/resolve/list/stats"}
 
 
-@mcp.tool()
+@_mcp_tool()
 def resource_registry_sync(
     scope: str = "all",
     force_refresh: bool = False,
@@ -5031,13 +5103,14 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    server = _get_mcp()
     if args.transport in ("streamable-http", "sse"):
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
+        server.settings.host = args.host
+        server.settings.port = args.port
     if args.transport == "streamable-http":
-        mcp.settings.streamable_http_path = args.path
-        mcp.settings.stateless_http = args.stateless_http
-        mcp.settings.json_response = args.json_response
+        server.settings.streamable_http_path = args.path
+        server.settings.stateless_http = args.stateless_http
+        server.settings.json_response = args.json_response
 
     _ensure_seminar_auto_signin_worker()
-    mcp.run(transport=args.transport)
+    server.run(transport=args.transport)

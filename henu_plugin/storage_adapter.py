@@ -13,6 +13,8 @@ import logging
 import re
 import shutil
 import tempfile
+import weakref
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -88,10 +90,17 @@ class PluginStorageAdapter:
 
     # Tests may set this to force staging under a temporary parent.
     _shared_temp_dir: Path | None = None
-    _user_locks: dict[tuple[int, str], asyncio.Lock] = {}
-    _shared_locks: dict[int, asyncio.Lock] = {}
+    _user_locks: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
+    _shared_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
-    def __init__(self, plugin: BasePlugin, storage_key: str, *, read_only: bool = False):
+    def __init__(
+        self,
+        plugin: BasePlugin,
+        storage_key: str,
+        *,
+        read_only: bool = False,
+        keys: Iterable[str] | None = None,
+    ):
         normalized = re.sub(
             r"[^0-9A-Za-z._-]+", "_", str(storage_key or "")
         ).strip("._-")
@@ -100,6 +109,9 @@ class PluginStorageAdapter:
         self._plugin = plugin
         self._storage_key = normalized
         self._read_only = read_only
+        self._selected_keys: frozenset[str] | None = (
+            frozenset(keys) if keys is not None else None
+        )
         self._paths: UserStoragePaths | None = None
         self._files: list[_StorageFile] = []
         self._original_bytes: dict[str, bytes] = {}
@@ -111,13 +123,21 @@ class PluginStorageAdapter:
 
     @classmethod
     def _lock_for_user(cls, storage_key: str) -> asyncio.Lock:
-        loop_id = id(asyncio.get_running_loop())
-        return cls._user_locks.setdefault((loop_id, storage_key), asyncio.Lock())
+        lock_key = (id(asyncio.get_running_loop()), storage_key)
+        lock = cls._user_locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._user_locks[lock_key] = lock
+        return lock
 
     @classmethod
     def _shared_lock(cls) -> asyncio.Lock:
         loop_id = id(asyncio.get_running_loop())
-        return cls._shared_locks.setdefault(loop_id, asyncio.Lock())
+        lock = cls._shared_locks.get(loop_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._shared_locks[loop_id] = lock
+        return lock
 
     def _build_paths(self) -> UserStoragePaths:
         parent = self._shared_temp_dir
@@ -153,43 +173,32 @@ class PluginStorageAdapter:
         )
 
     def _file_specs(self, paths: UserStoragePaths) -> list[_StorageFile]:
-        return [
-            _StorageFile(self._key(PREFIX_PROFILE), paths.profile_file),
-            _StorageFile(self._key(PREFIX_LOGIN_ATTEMPT), paths.user_root / "login_attempt.json"),
-            _StorageFile(self._key(PREFIX_XK_COOKIE), paths.xk_cookie_file),
-            _StorageFile(
-                self._key(PREFIX_LIBRARY_COOKIE), paths.library_cookie_file
-            ),
-            _StorageFile(
-                self._key(PREFIX_SEMINAR_TASK), paths.seminar_signin_task_file
-            ),
-            _StorageFile(self._key(PREFIX_SCHEDULE), paths.schedule_file),
-            _StorageFile(self._key(PREFIX_YUNFZ_TOKEN), paths.yunfz_token_file),
-            _StorageFile(self._key(PREFIX_CAS_COOKIE), paths.cas_cookie_file),
-            _StorageFile(
-                self._key(PREFIX_COURSE_MONITOR_CONFIG),
-                paths.course_monitor_config_file,
-            ),
-            _StorageFile(
-                self._key(PREFIX_COURSE_MONITOR_STATE),
-                paths.course_monitor_state_file,
-            ),
-            _StorageFile(
-                self._key(PREFIX_YUKETANG_CONFIG),
-                paths.yuketang_config_file,
-            ),
-            _StorageFile(self._key(PREFIX_USER_XIQUEER), paths.xiqueer_request_file),
-            _StorageFile(
-                PREFIX_SHARED_PERIOD_TIME,
-                paths.shared_data_dir / SHARED_PERIOD_TIME_FILE,
-                shared=True,
-            ),
-            _StorageFile(
-                PREFIX_SHARED_CALIBRATION,
-                paths.shared_data_dir / SHARED_CALIBRATION_FILE,
-                shared=True,
-            ),
-        ]
+        named = (
+            ("profile", _StorageFile(self._key(PREFIX_PROFILE), paths.profile_file)),
+            ("login_attempt", _StorageFile(self._key(PREFIX_LOGIN_ATTEMPT), paths.user_root / "login_attempt.json")),
+            ("xk_cookie", _StorageFile(self._key(PREFIX_XK_COOKIE), paths.xk_cookie_file)),
+            ("library_cookie", _StorageFile(self._key(PREFIX_LIBRARY_COOKIE), paths.library_cookie_file)),
+            ("seminar_task", _StorageFile(self._key(PREFIX_SEMINAR_TASK), paths.seminar_signin_task_file)),
+            ("schedule", _StorageFile(self._key(PREFIX_SCHEDULE), paths.schedule_file)),
+            ("yunfz_token", _StorageFile(self._key(PREFIX_YUNFZ_TOKEN), paths.yunfz_token_file)),
+            ("cas_cookie", _StorageFile(self._key(PREFIX_CAS_COOKIE), paths.cas_cookie_file)),
+            ("course_monitor_config", _StorageFile(self._key(PREFIX_COURSE_MONITOR_CONFIG), paths.course_monitor_config_file)),
+            ("course_monitor_state", _StorageFile(self._key(PREFIX_COURSE_MONITOR_STATE), paths.course_monitor_state_file)),
+            ("yuketang_config", _StorageFile(self._key(PREFIX_YUKETANG_CONFIG), paths.yuketang_config_file)),
+            ("xiqueer", _StorageFile(self._key(PREFIX_USER_XIQUEER), paths.xiqueer_request_file)),
+            ("shared:period_time", _StorageFile(PREFIX_SHARED_PERIOD_TIME, paths.shared_data_dir / SHARED_PERIOD_TIME_FILE, shared=True)),
+            ("shared:calibration", _StorageFile(PREFIX_SHARED_CALIBRATION, paths.shared_data_dir / SHARED_CALIBRATION_FILE, shared=True)),
+        )
+        if self._selected_keys is None:
+            return [spec for _, spec in named]
+        return [spec for name, spec in named if name in self._selected_keys]
+
+    async def _read_spec(self, spec: _StorageFile) -> bytes:
+        if spec.shared:
+            lock = self._shared_lock()
+            async with lock:
+                return await self._read_storage(spec.storage_key)
+        return await self._read_storage(spec.storage_key)
 
     async def load_all(self) -> UserStoragePaths:
         if self._paths is not None:
@@ -202,14 +211,13 @@ class PluginStorageAdapter:
         try:
             self._paths = self._build_paths()
             self._files = self._file_specs(self._paths)
-            for spec in self._files:
-                if spec.shared:
-                    async with self._shared_lock():
-                        payload = await self._read_storage(spec.storage_key)
-                else:
-                    payload = await self._read_storage(spec.storage_key)
-                self._validate_json_payload(spec.storage_key, payload)
-                spec.path.parent.mkdir(parents=True, exist_ok=True)
+            if len(self._files) > 1:
+                payloads = await asyncio.gather(*(self._read_spec(spec) for spec in self._files))
+            else:
+                payloads = [await self._read_spec(spec) for spec in self._files]
+            for spec, payload in zip(self._files, payloads):
+                if payload != b"{}":
+                    self._validate_json_payload(spec.storage_key, payload)
                 spec.path.write_bytes(payload)
                 self._original_bytes[spec.storage_key] = payload
             return self._paths
@@ -234,8 +242,9 @@ class PluginStorageAdapter:
                     payload = b"{}"
                 else:
                     payload = spec.path.read_bytes()
-                self._validate_json_payload(spec.storage_key, payload)
-                if payload != self._original_bytes.get(spec.storage_key, b"{}"):
+                original = self._original_bytes.get(spec.storage_key, b"{}")
+                if payload != original:
+                    self._validate_json_payload(spec.storage_key, payload)
                     changed.append((spec, payload))
 
             # Optimistic conflict detection also protects separate LangBot workers.
@@ -352,45 +361,3 @@ class PluginStorageAdapter:
         self._staging_root = None
         if root is not None:
             shutil.rmtree(root, ignore_errors=True)
-
-    # Compatibility helpers retained for older callers.
-    async def load_shared_period_time(self, file_path: Path) -> None:
-        file_path.write_bytes(await self._read_storage(PREFIX_SHARED_PERIOD_TIME))
-
-    async def save_shared_period_time(self, file_path: Path) -> None:
-        await self._write_storage(PREFIX_SHARED_PERIOD_TIME, file_path.read_bytes())
-
-    async def load_shared_calibration(self, file_path: Path) -> None:
-        file_path.write_bytes(await self._read_storage(PREFIX_SHARED_CALIBRATION))
-
-    async def save_shared_calibration(self, file_path: Path) -> None:
-        await self._write_storage(PREFIX_SHARED_CALIBRATION, file_path.read_bytes())
-
-    async def load_shared_xiqueer(self, file_path: Path) -> None:
-        # Legacy callers are redirected to the current user's private key.
-        file_path.write_bytes(
-            await self._read_storage(self._key(PREFIX_USER_XIQUEER))
-        )
-
-    async def save_shared_xiqueer(self, file_path: Path) -> None:
-        await self._write_storage(
-            self._key(PREFIX_USER_XIQUEER), file_path.read_bytes()
-        )
-
-
-_user_cache: dict[str, PluginStorageAdapter] = {}
-
-
-async def get_or_create_user_adapter(
-    plugin: BasePlugin, storage_key: str
-) -> PluginStorageAdapter:
-    adapter = PluginStorageAdapter(plugin, storage_key)
-    await adapter.load_all()
-    _user_cache[storage_key] = adapter
-    return adapter
-
-
-async def save_user_adapter(storage_key: str) -> None:
-    adapter = _user_cache.pop(storage_key, None)
-    if adapter is not None:
-        await adapter.save_all()

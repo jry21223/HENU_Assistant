@@ -8,6 +8,7 @@ read only as a migration source.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from campus_core import atomic_io
-from campus_core.empty_classroom.lock import FileLock
+from campus_core.file_lock import FileLock
 
 from ..storage_paths import ensure_dir, get_resource_registry_dir
 
@@ -26,6 +27,8 @@ _REGISTRY_PROCESS_LOCK = threading.RLock()
 _REGISTRY_TRANSACTION_STATE = threading.local()
 _REGISTRY_LOCK_TIMEOUT_SECONDS = 30.0
 _STATE_VERSION = 1
+_STATE_CACHE_MAX = 16
+_STATE_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 
 
 class RegistryStateError(RuntimeError):
@@ -110,7 +113,7 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
-    atomic_io.atomic_write_json(path, data)
+    atomic_io.atomic_write_json(path, data, compact=True)
 
 
 def _empty_state() -> dict[str, Any]:
@@ -151,8 +154,48 @@ def _read_canonical_state(path: Path) -> dict[str, Any]:
     return _normalized_state(payload)
 
 
-def _load_state_unlocked() -> dict[str, Any]:
+def _invalidate_state_cache(state_path: Path | None = None) -> None:
+    if state_path is None:
+        _STATE_CACHE.clear()
+        return
+    try:
+        key = str(state_path.resolve())
+    except OSError:
+        _STATE_CACHE.clear()
+        return
+    _STATE_CACHE.pop(key, None)
+
+
+def _load_state_read_unlocked() -> dict[str, Any]:
     state_path = _state_path()
+    try:
+        st = os.stat(state_path)
+    except FileNotFoundError:
+        _invalidate_state_cache(state_path)
+        state = _empty_state()
+        state["resources"] = _read_json(_resources_path())
+        state["aliases"] = _read_json(_aliases_path())
+        state["source_mappings"] = _read_json(_source_mappings_path())
+        state["sync_state"] = _read_json(_sync_state_path())
+        return state
+    except OSError as exc:
+        raise RegistryStateError(f"cannot read canonical registry state: {exc}") from exc
+
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    key = str(state_path.resolve())
+    cached = _STATE_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    state = _read_canonical_state(state_path)
+    if len(_STATE_CACHE) >= _STATE_CACHE_MAX and key not in _STATE_CACHE:
+        _STATE_CACHE.pop(next(iter(_STATE_CACHE)), None)
+    _STATE_CACHE[key] = (sig, state)
+    return state
+
+
+def _load_state_write_unlocked() -> dict[str, Any]:
+    state_path = _state_path()
+    _invalidate_state_cache(state_path)
     if state_path.exists():
         return _read_canonical_state(state_path)
 
@@ -164,6 +207,10 @@ def _load_state_unlocked() -> dict[str, Any]:
     state["source_mappings"] = _read_json(_source_mappings_path())
     state["sync_state"] = _read_json(_sync_state_path())
     return state
+
+
+def _load_state_unlocked() -> dict[str, Any]:
+    return _load_state_write_unlocked()
 
 
 def _remove_resource_indexes(state: dict[str, Any], resource_id: str) -> None:
@@ -190,17 +237,19 @@ def _remove_resources_indexes(state: dict[str, Any], resource_ids: set[str]) -> 
 
 
 def _save_state_unlocked(state: dict[str, Any]) -> None:
+    state_path = _state_path()
+    _invalidate_state_cache(state_path)
     normalized = _empty_state()
     for key in ("resources", "aliases", "source_mappings", "sync_state"):
         value = state.get(key)
         normalized[key] = value if isinstance(value, dict) else {}
-    _write_json(_state_path(), normalized)
+    _write_json(state_path, normalized)
 
 
 def load_resources() -> dict[str, dict[str, Any]]:
     """Load all resource records."""
     with registry_transaction():
-        resources = _load_state_unlocked()["resources"]
+        resources = _load_state_read_unlocked()["resources"]
         return dict(resources)
 
 
@@ -280,7 +329,7 @@ def upsert_resource_bundles(bundles: Iterable[ResourceBundle]) -> None:
 
 def get_resource_record(resource_id: str) -> dict[str, Any] | None:
     with registry_transaction():
-        record = _load_state_unlocked()["resources"].get(resource_id)
+        record = _load_state_read_unlocked()["resources"].get(resource_id)
         return dict(record) if isinstance(record, dict) else None
 
 
@@ -297,7 +346,7 @@ def delete_resource_record(resource_id: str) -> bool:
 
 def load_alias_index() -> dict[str, list[str]]:
     with registry_transaction():
-        index = _load_state_unlocked()["aliases"]
+        index = _load_state_read_unlocked()["aliases"]
         return {
             key: list(values)
             for key, values in index.items()
@@ -324,13 +373,13 @@ def add_alias_entry(alias: str, resource_id: str) -> None:
 
 def lookup_by_alias(alias: str) -> list[str]:
     with registry_transaction():
-        values = _load_state_unlocked()["aliases"].get(alias.strip().lower(), [])
+        values = _load_state_read_unlocked()["aliases"].get(alias.strip().lower(), [])
         return list(values) if isinstance(values, list) else []
 
 
 def load_source_mappings() -> dict[str, dict[str, str]]:
     with registry_transaction():
-        mappings = _load_state_unlocked()["source_mappings"]
+        mappings = _load_state_read_unlocked()["source_mappings"]
         return {
             system: dict(values)
             for system, values in mappings.items()
@@ -360,13 +409,13 @@ def add_source_mapping(system: str, source_id: str, resource_id: str) -> None:
 
 def resolve_source_id(system: str, source_id: str) -> str:
     with registry_transaction():
-        mapping = _load_state_unlocked()["source_mappings"].get(system, {})
+        mapping = _load_state_read_unlocked()["source_mappings"].get(system, {})
         return str(mapping.get(source_id, "")) if isinstance(mapping, dict) else ""
 
 
 def load_sync_state() -> dict[str, Any]:
     with registry_transaction():
-        return dict(_load_state_unlocked()["sync_state"])
+        return dict(_load_state_read_unlocked()["sync_state"])
 
 
 def save_sync_state(state_value: dict[str, Any]) -> None:

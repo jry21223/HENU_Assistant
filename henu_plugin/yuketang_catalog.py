@@ -7,12 +7,32 @@ import hashlib
 import json
 import re
 import shlex
+import threading
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
 
 from henu_plugin.yuketang_config import VALID_DOMAINS
+
+_ORIG_GET = requests.get
+_THREAD_LOCAL = threading.local()
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_DIGITS_RE = re.compile(r"[0-9]+")
+
+
+def _pooled_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is _ORIG_GET:
+        return _pooled_session().get(url, **kwargs)
+    return requests.get(url, **kwargs)
 
 
 class CatalogError(RuntimeError):
@@ -33,8 +53,8 @@ class RainCatalog:
 
     def _read(self, path: str) -> dict[str, Any]:
         try:
-            response = requests.get(f"https://{self.domain}{path}", headers=self._headers,
-                                    timeout=10, allow_redirects=False)
+            response = _http_get(f"https://{self.domain}{path}", headers=self._headers,
+                                 timeout=10, allow_redirects=False)
             if response.status_code != 200:
                 raise CatalogError("rain_query_failed", "雨课堂只读查询失败，请检查登录状态后重试。")
             payload = response.json()
@@ -79,7 +99,7 @@ class RainCatalog:
             name = base.get("name") if isinstance(base, dict) else None
             label = value.get("name")
             identifier = str(value.get("classroom_id") or "")
-            if (not re.fullmatch(r"[0-9]+", identifier) or not isinstance(name, str)
+            if (not _DIGITS_RE.fullmatch(identifier) or not isinstance(name, str)
                     or not isinstance(label, str) or not name.strip() or not label.strip()
                     or label != label.strip() or len(label) > 64
                     or any(ord(char) < 32 for char in name + label)):
@@ -93,7 +113,7 @@ class RainCatalog:
               include_cover: bool = True) -> list[dict[str, Any]]:
         """List assessments; quiz operations never need another exam's cover."""
         identifier = classroom["classroom_id"]
-        if not re.fullmatch(r"[0-9]+", identifier):
+        if not _DIGITS_RE.fullmatch(identifier):
             raise CatalogError("rain_response_invalid", "班级标识无效。")
         payload = self._read(f"/v2/api/web/logs/learn/{identifier}?actype=5&page=0&offset=100&sort=-1")
         data = payload.get("data")
@@ -143,7 +163,7 @@ class RainCatalog:
             exam_id = str(activity.get("courseware_id") or "")
             status = activity.get("status")
             title = activity.get("title", "")
-            if not re.fullmatch(r"[0-9]+", exam_id) or type(status) is not int or not isinstance(title, str):
+            if not _DIGITS_RE.fullmatch(exam_id) or type(status) is not int or not isinstance(title, str):
                 raise CatalogError("rain_response_invalid", "考试标识、状态或标题格式无效。")
             identity = (activity_type, exam_id)
             if identity in identities:
@@ -173,7 +193,7 @@ class RainCatalog:
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
                     try:
                         ts = value / 1000 if value > 1e12 else value
-                        record[key + "_china"] = datetime.fromtimestamp(ts, ZoneInfo("Asia/Shanghai")).isoformat()
+                        record[key + "_china"] = datetime.fromtimestamp(ts, _SHANGHAI_TZ).isoformat()
                     except (ValueError, OverflowError, OSError):
                         raise CatalogError("rain_response_invalid", "测评时间格式无效。") from None
             record.update({"course_name": classroom["course_name"], "classroom_label": classroom["classroom_label"],
@@ -186,7 +206,7 @@ class RainCatalog:
             record["status_label"] = ({0: "未开始", 1: "进行中", 2: "已交卷", 3: "已结束", 4: "状态处理中"}
                 if is_quiz else {0: "未开始", 1: "进行中", 2: "已结束", 3: "已交卷"}).get(status, "状态未知")
             deadline = record.get("deadline_china")
-            expired = bool(deadline and datetime.fromisoformat(deadline) <= datetime.now(ZoneInfo("Asia/Shanghai")))
+            expired = bool(deadline and datetime.fromisoformat(deadline) <= datetime.now(_SHANGHAI_TZ))
             record["expired"] = expired
             record["can_start"] = status == 0 and not expired
             record["can_continue"] = status == 1 and not expired

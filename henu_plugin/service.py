@@ -45,10 +45,11 @@ from henu_plugin.storage_adapter import (
     SHARED_CALIBRATION_FILE,
     SHARED_PERIOD_TIME_FILE,
     SHARED_XIQUEER_FILE,
+    UserStoragePaths,
 )
 from henu_plugin import yuketang_config
 from henu_plugin import bridge_client
-from henu_plugin.kit_client import ENV_FILE
+from henu_plugin.kit_client import ENV_FILE, read_env_file
 from henu_plugin.yuketang_catalog import CatalogError, RainCatalog, resolve_classroom
 from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH, QuizError, RainQuiz
 
@@ -79,24 +80,6 @@ _CURRENT_USER_PATHS: contextvars.ContextVar["UserStoragePaths | None"] = context
 )
 
 
-def _run_in_user_storage(
-    paths: "UserStoragePaths | None",
-    func: Callable[..., Any],
-    *args: Any,
-) -> Any:
-    """Execute a sync function under user storage paths.
-
-    This reuses HenuPluginService._activate_user_storage for the actual
-    global-path activation, including the shared _RUNTIME_STATE_LOCK logic.
-    """
-    if paths is None:
-        return func(*args)
-
-    service = HenuPluginService(Path(__file__).resolve().parent)
-    with service._activate_user_storage(paths):
-        return func(*args)
-
-
 def set_current_user_paths(paths: "UserStoragePaths | None") -> None:
     """Set the current user's storage paths for the active execution context."""
     _CURRENT_USER_PATHS.set(paths)
@@ -105,21 +88,6 @@ def set_current_user_paths(paths: "UserStoragePaths | None") -> None:
 def get_current_user_paths() -> "UserStoragePaths | None":
     """Get the current user's storage paths."""
     return _CURRENT_USER_PATHS.get()
-
-
-@dataclass(frozen=True)
-class UserStoragePaths:
-    user_root: Path
-    profile_file: Path
-    xk_cookie_file: Path
-    library_cookie_file: Path
-    seminar_signin_task_file: Path
-    schedule_file: Path
-    yunfz_token_file: Path
-    cas_cookie_file: Path
-    yuketang_config_file: Path
-    output_dir: Path
-    shared_data_dir: Path  # 公共共享缓存目录（data/shared/）
 
 
 def _text(value: Any, *, strip: bool = True) -> str:
@@ -153,21 +121,19 @@ def _clean_session_id(value: Any) -> str:
     return "" if text in {"", "0", "None", "none"} else text
 
 
-def _electricity_context_path() -> Path | None:
+def _electricity_context_path(configured_path: str = "") -> Path | None:
     """运营者导入的云缴费上下文；相对路径以插件根目录为准。"""
-    value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "")
+    value = os.environ.get("HENU_ELECTRICITY_CONTEXT", "").strip() or configured_path
     if not value:
         with contextlib.suppress(FileNotFoundError):
-            for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-                key, sep, raw = line.partition("=")
-                if sep and key.strip() == "HENU_ELECTRICITY_CONTEXT":
-                    value = (shlex.split(raw, comments=True) or [""])[0]
+            value = read_env_file(ENV_FILE, {"HENU_ELECTRICITY_CONTEXT"}).get("HENU_ELECTRICITY_CONTEXT", "")
     return ENV_FILE.parent / Path(value.strip()).expanduser() if value.strip() else None
 
 
 class HenuPluginService:
-    def __init__(self, base_dir: Path):
+    def __init__(self, base_dir: Path, *, get_plugin_config: Callable[[], dict[str, Any]] | None = None):
         self.base_dir = base_dir
+        self._get_plugin_config = get_plugin_config
         # Storage is managed via LangBot Storage API
         # User paths are set via set_current_user_paths() before tool execution
 
@@ -1018,7 +984,8 @@ class HenuPluginService:
         deadline = time.monotonic() + _ELECTRICITY_QUERY_SECONDS
         try:
             future = _ELECTRICITY_WORKER.submit(
-                self._electricity_query, spec.params, deadline=deadline, openid=identity.qq, address=address,
+                contextvars.copy_context().run, self._electricity_query, spec.params,
+                deadline=deadline, openid=identity.qq, address=address,
             )
         except RuntimeError:
             _ELECTRICITY_SLOT.release()
@@ -1035,9 +1002,10 @@ class HenuPluginService:
 
     def _electricity_query(self, params: dict[str, Any], *, deadline: float | None = None,
                            openid: str = "", address: electricity_client.MeterAddress | None = None) -> dict[str, Any]:
-        path = _electricity_context_path()
+        config = self._get_plugin_config() if self._get_plugin_config is not None else {}
+        path = _electricity_context_path(_text(config.get("electricity_context_path")))
         if path is None:
-            return {"success": False, "msg": "电费查询未配置，需要管理员设置 HENU_ELECTRICITY_CONTEXT。"}
+            return {"success": False, "msg": "电费查询未配置，请管理员填写插件的「查电登录态文件路径」或设置 HENU_ELECTRICITY_CONTEXT。"}
         openid = openid or self._current_openid()
         if openid and _ELECTRICITY_COOLDOWN.get(openid):
             return {"success": False, "msg": "查询太快，请 10 秒后再试。"}

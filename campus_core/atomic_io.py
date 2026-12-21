@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from campus_core.empty_classroom.lock import FileLock
+from campus_core.file_lock import FileLock
 
 
 _LOCKS_GUARD = threading.Lock()
@@ -102,12 +102,19 @@ def atomic_write_text(path: str | os.PathLike[str], text: str, *, encoding: str 
             pass
 
 
-def atomic_write_json(path: str | os.PathLike[str], value: Any) -> None:
+def atomic_write_json(
+    path: str | os.PathLike[str],
+    value: Any,
+    *,
+    compact: bool = False,
+) -> None:
     """Serialize JSON and replace its destination atomically."""
-    atomic_write_text(
-        path,
-        json.dumps(value, ensure_ascii=False, indent=2),
+    encoded = (
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        if compact
+        else json.dumps(value, ensure_ascii=False, indent=2)
     )
+    atomic_write_text(path, encoded)
 
 
 __all__ = ["atomic_write_json", "atomic_write_text", "file_transaction"]

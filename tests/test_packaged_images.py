@@ -7,6 +7,7 @@ import sys
 from zipfile import ZipFile
 
 import pytest
+import yaml
 
 
 def test_lbp_package_renders_images_without_source_assets(tmp_path):
@@ -28,7 +29,12 @@ def test_lbp_package_renders_images_without_source_assets(tmp_path):
             "HENUUI-Regular.ttf", "HENUUI-Medium.ttf", "HENUUI-Bold.ttf",
         )}
         required.add("campus_core/config/electricity_area_aliases.toml")
-        assert required <= set(archive.namelist())
+        entries = set(archive.namelist())
+        assert required <= entries
+        assert ".env" not in entries
+        assert not any(name.startswith("output/private/") for name in entries)
+        config = yaml.safe_load(archive.read("manifest.yaml"))["spec"]["config"]
+        assert any(item["name"] == "electricity_context_path" and not item["required"] for item in config)
         evidence_dir = "docs/wmxy/evidence"
         for filename in ("electricity-other-rooms.jsonl", "electricity-room-catalog.jsonl",
                          "electricity-webview-requests.jsonl"):

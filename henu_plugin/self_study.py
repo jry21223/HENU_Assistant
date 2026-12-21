@@ -17,8 +17,13 @@ KAIFENG_CLOCK = dict(zip((str(n) for n in range(1, 14)), (
         ('10:55', '11:40'), ('11:45', '12:30'), ('14:05', '14:50'),
         ('15:00', '15:45'), ('15:55', '16:40'), ('17:00', '17:45'),
         ('17:55', '18:40'), ('19:10', '19:55'), ('20:05', '20:50'), ('20:55', '21:40')))))
+_SHANGHAI_TZ = ZoneInfo('Asia/Shanghai')
+_SELF_STUDY_NUM_RE = re.compile(r'[1-9][0-9]?')
+_SELF_STUDY_LOC_RE = re.compile(r'(?:(金明|明伦|龙子湖)(?:校区)?)?([\u4e00-\u9fffA-Za-z0-9]{1,30}楼(?:[1-9]\d?)?)?(?:第([1-5])大节)?')
+
+
 def campus_now():
-    return datetime.now(ZoneInfo('Asia/Shanghai'))
+    return datetime.now(_SHANGHAI_TZ)
 
 
 async def _saved_clock_matches(plugin):
@@ -88,9 +93,12 @@ async def handle_self_study(plugin, ctx, text):
     from components.cli_tools.henu_cli_safe import HenuCliSafe
 
     initial = text in {'找自习室', '空教室查询'}
-    number_choice = re.fullmatch(r'[1-9][0-9]?', text)
-    location = re.fullmatch(r'(?:(金明|明伦|龙子湖)(?:校区)?)?([\u4e00-\u9fffA-Za-z0-9]{1,30}楼(?:[1-9]\d?)?)?(?:第([1-5])大节)?', text)
+    number_choice = _SELF_STUDY_NUM_RE.fullmatch(text)
+    location = _SELF_STUDY_LOC_RE.fullmatch(text)
     if not initial and not number_choice and (not location or not any(location.groups())):
+        return False
+    pending = getattr(plugin, '_self_study_pending', None) or {}
+    if not initial and not pending:
         return False
     if getattr(ctx, 'is_prevent_postorder', False):
         return True
@@ -99,11 +107,12 @@ async def handle_self_study(plugin, ctx, text):
     launcher = str(getattr(ctx.event, 'launcher_id', '') or '').strip()
     if kind not in {'person', 'group'} or not sender or not launcher:
         return False
+    if not initial and not any(k[3] == sender for k in pending):
+        return False
     bot = str(await ctx.get_bot_uuid() or '')
     if not bot:
         return False
     key = (bot, kind, launcher, sender)
-    pending = getattr(plugin, '_self_study_pending', {})
     pending = {k: v for k, v in pending.items() if v['expires'] > time.monotonic()}
     plugin._self_study_pending = pending
     previous = pending.get(key)

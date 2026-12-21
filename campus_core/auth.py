@@ -14,10 +14,18 @@ from henu_mcp.core.cas_session import extract_cas_cookies
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import requests
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
 
 from .time_utils import _now_dt, TimeUtilsMixin
+
+
+def _aes_cbc_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(plaintext) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return encryptor.update(padded) + encryptor.finalize()
 
 
 class AuthMixin:
@@ -40,10 +48,8 @@ class AuthMixin:
         random_prefix = self._random_string(64)
         iv_str = self._random_string(16)
         text = random_prefix + password
-        key_bytes = salt.encode("utf-8")
-        iv_bytes = iv_str.encode("utf-8")
-        cipher = AES.new(key_bytes, AES.MODE_CBC, iv_bytes)
-        return base64.b64encode(cipher.encrypt(pad(text.encode("utf-8"), AES.block_size))).decode("utf-8")
+        encrypted = _aes_cbc_encrypt(salt.encode("utf-8"), iv_str.encode("utf-8"), text.encode("utf-8"))
+        return base64.b64encode(encrypted).decode("utf-8")
 
     def _api_aes_key(self) -> bytes:
         date_text = _now_dt().strftime("%Y%m%d")
@@ -51,8 +57,7 @@ class AuthMixin:
 
     def _encrypt_api_payload(self, data: dict[str, Any]) -> str:
         plain = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        cipher = AES.new(self._api_aes_key(), AES.MODE_CBC, self.API_IV.encode("utf-8"))
-        encrypted = cipher.encrypt(pad(plain, AES.block_size))
+        encrypted = _aes_cbc_encrypt(self._api_aes_key(), self.API_IV.encode("utf-8"), plain)
         return base64.b64encode(encrypted).decode("utf-8")
 
     def _set_auth_header(self) -> None:
@@ -189,6 +194,7 @@ class AuthMixin:
             and not path.startswith("/v4/login/")
         ):
             # token 过期时自动重登一次并重试原请求
+            self._token_verified_at = 0.0
             if self.login():
                 retry_payload = {"aesjson": self._encrypt_api_payload(data)} if is_crypto else data
                 retry_resp = self.session.post(f"{self.base_url}{path}", json=retry_payload, timeout=25)
@@ -214,20 +220,31 @@ class AuthMixin:
             self._set_last_error("图书馆登录成功但未返回 token")
             return False
         self._set_last_error("")
+        self._token_verified_at = time.monotonic()
+        self._token_verified_value = self.token
         return True
 
     def _is_token_valid(self) -> bool:
         if not self.token:
             return False
+        saved_only = getattr(self, "_saved_session_only", False)
+        if (
+            not saved_only
+            and getattr(self, "_token_verified_value", "") == self.token
+            and (time.monotonic() - getattr(self, "_token_verified_at", 0.0)) < 5.0
+        ):
+            return True
         try:
             check_day = dt.date.today().strftime("%Y-%m-%d")
             resp = self._post_json("/v4/space/pick", {"date": check_day}, allow_reauth=False)
             code = resp.get("code")
-            if getattr(self, "_saved_session_only", False):
+            if saved_only:
                 return type(code) is int and code == 0
             msg = str(resp.get("message") or resp.get("msg") or "")
             if code == 10001 or "尚未登录" in msg:
                 return False
+            self._token_verified_at = time.monotonic()
+            self._token_verified_value = self.token
             return True
         except Exception:
             return False
@@ -244,6 +261,7 @@ class AuthMixin:
             return True
 
         self.token = ""
+        self._token_verified_at = 0.0
         self._set_auth_header()
 
         service_url = f"{self.base_url}/v4/login/cas"
@@ -251,12 +269,15 @@ class AuthMixin:
         original_content_type = self.session.headers.pop("Content-Type", None)
 
         try:
+            step2_resp = None
             # 2) 先尝试 TGT 免密跳转
             try:
                 resp = self.session.get(cas_auth_url, allow_redirects=True, timeout=25)
                 cas_ticket = self._extract_cas_ticket(resp.url)
                 if cas_ticket and self._exchange_cas_ticket(cas_ticket):
                     return True
+                if not cas_ticket:
+                    step2_resp = resp
             except Exception as exc:
                 self._set_last_error(f"访问 CAS 登录入口失败: {self._exc_text(exc)}")
 
@@ -266,11 +287,15 @@ class AuthMixin:
                 return False
 
             # 3) 密码登录 CAS
-            try:
-                login_page = self.session.get(cas_auth_url, timeout=25)
-            except Exception as exc:
-                self._set_last_error(f"获取 CAS 登录页失败: {self._exc_text(exc)}")
-                return False
+            step2_text = str(getattr(step2_resp, "text", "") or "") if step2_resp is not None else ""
+            if 'name="execution"' in step2_text and 'id="pwdEncryptSalt"' in step2_text:
+                login_page = step2_resp
+            else:
+                try:
+                    login_page = self.session.get(cas_auth_url, timeout=25)
+                except Exception as exc:
+                    self._set_last_error(f"获取 CAS 登录页失败: {self._exc_text(exc)}")
+                    return False
 
             try:
                 execution_match = re.search(r'name="execution" value="(.*?)"', login_page.text)

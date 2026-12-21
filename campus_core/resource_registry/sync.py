@@ -19,7 +19,7 @@ from .models import (
     ResourceRecord,
     build_resource_id,
 )
-from .registry import upsert_resource
+from .registry import upsert_resources
 
 
 def _now_iso() -> str:
@@ -44,8 +44,9 @@ def sync_classrooms_from_metadata(
     Returns:
         {"success": bool, "synced_count": int, "errors": [str, ...]}
     """
-    synced = 0
+    records: list[ResourceRecord] = []
     errors: list[str] = []
+    now = _now_iso()
 
     # 同步校区资源
     campus_map: dict[str, str] = {}
@@ -57,7 +58,7 @@ def sync_classrooms_from_metadata(
         campus_map[code] = name
 
         campus_rid = build_resource_id("campus", campus_code=code)
-        record = ResourceRecord(
+        records.append(ResourceRecord(
             resource_id=campus_rid,
             resource_type=RESOURCE_TYPE_CAMPUS,
             display_name=name,
@@ -65,10 +66,8 @@ def sync_classrooms_from_metadata(
             aliases=[name],
             source={"system": "xk"},
             location={"campusCode": code, "campusName": name},
-            updated_at=_now_iso(),
-        )
-        upsert_resource(record)
-        synced += 1
+            updated_at=now,
+        ))
 
     # 同步楼房资源
     building_map: dict[str, dict[str, str]] = {}  # building_code → {code, name, campus}
@@ -84,7 +83,7 @@ def sync_classrooms_from_metadata(
             cn_name = normalize_building_name(b_name)
             building_rid = build_resource_id("building", campus_code=campus_code, building_code=b_code)
 
-            record = ResourceRecord(
+            records.append(ResourceRecord(
                 resource_id=building_rid,
                 resource_type=RESOURCE_TYPE_BUILDING,
                 display_name=f"{campus_name} {cn_name}",
@@ -92,10 +91,8 @@ def sync_classrooms_from_metadata(
                 aliases=generate_aliases(campus_name, b_name),
                 source={"system": "xk", "source_building_code": b_code},
                 location={"campusCode": campus_code, "campusName": campus_name, "buildingCode": b_code, "buildingName": b_name},
-                updated_at=_now_iso(),
-            )
-            upsert_resource(record)
-            synced += 1
+                updated_at=now,
+            ))
 
     # 同步教室资源
     for building_code, classrooms in classrooms_by_building.items():
@@ -103,6 +100,7 @@ def sync_classrooms_from_metadata(
         bld_name = bld_info.get("name", building_code)
         campus_code = bld_info.get("campus_code", "")
         campus_name = campus_map.get(campus_code, campus_code)
+        cn_building = normalize_building_name(bld_name)
 
         for cr in classrooms:
             room_id = cr.get("room_id", cr.get("roomId", ""))
@@ -120,11 +118,10 @@ def sync_classrooms_from_metadata(
                 room_id=room_id,
             )
 
-            cn_building = normalize_building_name(bld_name)
             cn_room = normalize_room_name(room_name)
             display_name = f"{campus_name} {cn_building}{cn_room}"
 
-            record = ResourceRecord(
+            records.append(ResourceRecord(
                 resource_id=rid,
                 resource_type=RESOURCE_TYPE_CLASSROOM,
                 display_name=display_name,
@@ -145,12 +142,12 @@ def sync_classrooms_from_metadata(
                     "typeName": type_name,
                 },
                 attributes={"capacity": capacity, "type_name": type_name},
-                updated_at=_now_iso(),
-            )
-            upsert_resource(record)
-            synced += 1
+                updated_at=now,
+            ))
 
-    return {"success": True, "synced_count": synced, "errors": errors}
+    if records:
+        upsert_resources(records)
+    return {"success": True, "synced_count": len(records), "errors": errors}
 
 
 # ── 图书馆同步 ────────────────────────────────────────────
@@ -169,7 +166,8 @@ def sync_library_resources(
     Returns:
         {"success": bool, "synced_count": int}
     """
-    synced = 0
+    records: list[ResourceRecord] = []
+    now = _now_iso()
 
     library_id = "henu_library"  # 河南大学图书馆统一 ID
 
@@ -181,7 +179,7 @@ def sync_library_resources(
 
         rid = build_resource_id("library_area", library_id=library_id, area_id=area_id)
 
-        record = ResourceRecord(
+        records.append(ResourceRecord(
             resource_id=rid,
             resource_type="library_area",
             display_name=f"图书馆 {area_name}",
@@ -189,10 +187,8 @@ def sync_library_resources(
             aliases=[area_name, f"图书馆{area_name}"],
             source={"system": "library", "source_id": area_id},
             location={"libraryId": library_id, "areaId": area_id, "areaName": area_name},
-            updated_at=_now_iso(),
-        )
-        upsert_resource(record)
-        synced += 1
+            updated_at=now,
+        ))
 
     if seats:
         for seat in seats:
@@ -208,7 +204,7 @@ def sync_library_resources(
                 seat_no=seat_no,
             )
 
-            record = ResourceRecord(
+            records.append(ResourceRecord(
                 resource_id=rid,
                 resource_type="library_seat",
                 display_name=f"图书馆座位 {seat_no}",
@@ -216,12 +212,12 @@ def sync_library_resources(
                 aliases=[seat_no, f"座位{seat_no}"],
                 source={"system": "library", "source_id": seat_no},
                 location={"libraryId": library_id, "areaId": area_id, "seatNo": seat_no},
-                updated_at=_now_iso(),
-            )
-            upsert_resource(record)
-            synced += 1
+                updated_at=now,
+            ))
 
-    return {"success": True, "synced_count": synced}
+    if records:
+        upsert_resources(records)
+    return {"success": True, "synced_count": len(records)}
 
 
 # ── 研讨室同步 ────────────────────────────────────────────
@@ -238,7 +234,8 @@ def sync_seminar_resources(
     Returns:
         {"success": bool, "synced_count": int}
     """
-    synced = 0
+    records: list[ResourceRecord] = []
+    now = _now_iso()
 
     for room in rooms:
         area_id = str(room.get("areaId", room.get("area_id", room.get("id", ""))))
@@ -251,7 +248,7 @@ def sync_seminar_resources(
         capacity = room.get("capacity", room.get("seatCount", 0))
         floor = room.get("floor", room.get("floorName", ""))
 
-        record = ResourceRecord(
+        records.append(ResourceRecord(
             resource_id=rid,
             resource_type="seminar_room",
             display_name=f"研讨室 {room_name}" if room_name else f"研讨室 {area_id}",
@@ -260,9 +257,9 @@ def sync_seminar_resources(
             source={"system": "seminar", "source_id": area_id},
             location={"areaId": area_id, "roomName": room_name, "capacity": capacity, "floor": floor},
             attributes={"capacity": capacity, "floor": floor},
-            updated_at=_now_iso(),
-        )
-        upsert_resource(record)
-        synced += 1
+            updated_at=now,
+        ))
 
-    return {"success": True, "synced_count": synced}
+    if records:
+        upsert_resources(records)
+    return {"success": True, "synced_count": len(records)}

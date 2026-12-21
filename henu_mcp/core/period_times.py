@@ -5,9 +5,31 @@ import re
 from typing import Any
 
 
+_HHMM_RE = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+_JIECI_RE = re.compile(r"第\s*(\d+)\s*节")
+_TEXT_PATTERNS = (
+    (
+        re.compile(
+            r"第?\s*(\d{1,2})\s*节[^0-9]{0,30}([0-2]?\d:[0-5]\d)"
+            r"\s*(?:-|~|—|–|至)\s*([0-2]?\d:[0-5]\d)",
+            re.I,
+        ),
+        (1, 2, 3),
+    ),
+    (
+        re.compile(
+            r"([0-2]?\d:[0-5]\d)\s*(?:-|~|—|–|至)\s*([0-2]?\d:[0-5]\d)"
+            r"[^第]{0,30}第?\s*(\d{1,2})\s*节",
+            re.I,
+        ),
+        (3, 1, 2),
+    ),
+)
+
+
 def is_hhmm(text: str) -> bool:
     """Return whether *text* is a valid 24-hour ``HH:MM`` value."""
-    return bool(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", text or ""))
+    return bool(_HHMM_RE.fullmatch(text or ""))
 
 
 def to_minutes(hhmm: str) -> int:
@@ -85,7 +107,7 @@ def extract_period_times_from_xiqueer_json(text: str) -> dict[str, dict[str, str
     for row in rows:
         if not isinstance(row, dict):
             continue
-        match = re.search(r"第\s*(\d+)\s*节", str(row.get("jieci", "") or ""))
+        match = _JIECI_RE.search(str(row.get("jieci", "") or ""))
         start = str(row.get("time", "") or "").strip().zfill(5)
         if not match or not is_hhmm(start):
             continue
@@ -103,25 +125,7 @@ def extract_period_times_from_xiqueer_json(text: str) -> dict[str, dict[str, str
 
 def extract_period_times_from_text(text: str) -> dict[str, dict[str, str]]:
     candidates: dict[str, dict[str, str]] = {}
-    patterns = (
-        (
-            re.compile(
-                r"第?\s*(\d{1,2})\s*节[^0-9]{0,30}([0-2]?\d:[0-5]\d)"
-                r"\s*(?:-|~|—|–|至)\s*([0-2]?\d:[0-5]\d)",
-                re.I,
-            ),
-            (1, 2, 3),
-        ),
-        (
-            re.compile(
-                r"([0-2]?\d:[0-5]\d)\s*(?:-|~|—|–|至)\s*([0-2]?\d:[0-5]\d)"
-                r"[^第]{0,30}第?\s*(\d{1,2})\s*节",
-                re.I,
-            ),
-            (3, 1, 2),
-        ),
-    )
-    for pattern, (period_index, start_index, end_index) in patterns:
+    for pattern, (period_index, start_index, end_index) in _TEXT_PATTERNS:
         for match in pattern.finditer(text or ""):
             period = str(int(match.group(period_index)))
             start = match.group(start_index).zfill(5)

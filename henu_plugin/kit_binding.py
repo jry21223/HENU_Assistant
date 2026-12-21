@@ -12,6 +12,7 @@ import re
 import time
 import unicodedata
 import uuid
+import weakref
 
 from langbot_plugin.api.entities.builtin.platform.message import MessageChain, Plain
 from henu_plugin.qq_cards import reply_card
@@ -57,7 +58,7 @@ class UsedSourceLedgerFull(RuntimeError):
 class KitBindingCoordinator:
     def __init__(self, listener):
         self.listener = listener
-        self.locks = {}
+        self.locks = weakref.WeakValueDictionary()
         self.watchers = {}
 
     async def _get_optional_storage(self, key):
@@ -152,6 +153,13 @@ class KitBindingCoordinator:
         await self._save(target, ledger)
         return False
 
+    def _lock(self, key: str) -> asyncio.Lock:
+        lock = self.locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.locks[key] = lock
+        return lock
+
     async def _remember_fallback_confirmation(self, ctx, bot):
         """Record a plain confirmation before allowing another flow to handle it."""
         sender = str(getattr(ctx.event, "sender_id", "") or "")
@@ -167,8 +175,7 @@ class KitBindingCoordinator:
             return False
         key = self._scope_key(bot, sender) if bot else None
         lock_key = key or "kit-binding-unknown:" + hashlib.sha256(sender.encode()).hexdigest()
-        lock = self.locks.setdefault(lock_key, asyncio.Lock())
-        async with lock:
+        async with self._lock(lock_key):
             return await self._used_source(key, sender, source_id)
 
     async def _has_active_pending_for_sender(self, sender, conversation):
@@ -298,7 +305,7 @@ class KitBindingCoordinator:
             await self._stop_reply(ctx, "无法确认当前 QQ 身份，本次未执行。")
             return True
         key = self._scope_key(bot, sender)
-        lock = self.locks.setdefault(key, asyncio.Lock())
+        lock = self._lock(key)
         if lock.locked():
             await self._stop_reply(ctx, "绑定操作正在处理中，请等待结果。")
             return True
@@ -599,7 +606,7 @@ class KitBindingCoordinator:
         try:
             for _ in range(55):
                 await asyncio.sleep(4)
-                async with self.locks[key]:
+                async with self._lock(key):
                     pending = await self._read(key)
                     if (
                         not pending

@@ -10,6 +10,7 @@ import re
 import secrets
 import shlex
 import time
+import weakref
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -17,6 +18,14 @@ from henu_plugin.qq_cards import Card, card_chain, scope, result_card
 from henu_plugin.qq_buttons import actions, envelope, confirmation_actions
 
 active_selection = ContextVar('rain_entry_selection', default=None)
+_RAIN_PREFIX_RE = re.compile(r'^(?:请|帮我|我想)\s*(?=(?:开始考试|开始测验|查看雨课堂|看看雨课堂))')
+_RAIN_CHOICE_RE = re.compile(r'(?:选择|选|查看)(?:测评)?第?\s*([1-9]\d{0,2})\s*(?:项|个|份)?')
+_RAIN_SEARCH_RE = re.compile(r'(?:选择|查看|查找测评)\s+(.{1,128})')
+_RAIN_KNOWN = frozenset({
+    '雨课堂', '雨课堂首页', '开始考试', '开始测验', '参加考试', '雨课堂考试', '测评列表',
+    '雨课堂状态', '雨课堂配置', '雨课堂帮助', '雨课堂课程', '测评下一页', '测评上一页', '全部测评',
+    '开始这份测评', '开始这份考试', '开始这份测验', '继续这份测评', '查看当前测评',
+})
 
 
 @dataclass
@@ -61,17 +70,14 @@ class RainEntry:
 
     async def handle(self, ctx, text):
         text = text.strip().rstrip('。！？!?')
-        text = re.sub(r'^(?:请|帮我|我想)\s*(?=(?:开始考试|开始测验|查看雨课堂|看看雨课堂))', '', text)
+        text = _RAIN_PREFIX_RE.sub('', text)
         if text in {'查看雨课堂', '看看雨课堂'}:
             text = '雨课堂'
-        known = {'雨课堂', '雨课堂首页', '开始考试', '开始测验', '参加考试', '雨课堂考试', '测评列表',
-            '雨课堂状态', '雨课堂配置', '雨课堂帮助', '雨课堂课程', '测评下一页', '测评上一页', '全部测评',
-            '开始这份测评', '开始这份考试', '开始这份测验', '继续这份测评', '查看当前测评'}
-        choice = re.fullmatch(r'(?:选择|选|查看)(?:测评)?第?\s*([1-9]\d{0,2})\s*(?:项|个|份)?', text)
-        search = re.fullmatch(r'(?:选择|查看|查找测评)\s+(.{1,128})', text)
+        choice = _RAIN_CHOICE_RE.fullmatch(text)
+        search = _RAIN_SEARCH_RE.fullmatch(text)
         visible = any(text in {r.get('title'), r.get('course_name'), r.get('classroom_label')}
             for state in self.selections.values() for r in state.rows)
-        if text not in known and not choice and not search and not visible:
+        if text not in _RAIN_KNOWN and not choice and not search and not visible:
             return False
         getter = getattr(ctx, 'get_bot_uuid', None)
         owner = scope(str(await getter() or ''), ctx.event) if callable(getter) else None
@@ -90,15 +96,13 @@ class RainEntry:
         elif text in {'开始这份测评', '开始这份考试', '开始这份测验', '继续这份测评', '查看当前测评'}:
             operation = 'preview' if text.startswith('开始') else 'refresh'
         else:
-            match = re.fullmatch(r'(?:选择|选|查看)(?:测评)?第?\s*([1-9]\d{0,2})\s*(?:项|个|份)?', text)
-            if match:
-                operation, value = 'select', int(match[1])
+            if choice:
+                operation, value = 'select', int(choice[1])
             elif current:
-                match = re.fullmatch(r'(?:选择|查看|查找测评)\s+(.{1,128})', text)
                 candidates = [(current.page - 1) * current.page_size + i + 1 for i, row in enumerate(current.rows)
                     if text in {row.get('title'), row.get('course_name'), row.get('classroom_label')}]
-                if match:
-                    operation, value = 'search', match[1].strip()
+                if search:
+                    operation, value = 'search', search[1].strip()
                 elif candidates:
                     operation, value = 'select', candidates[0] if len(candidates) == 1 else text
         if not operation:
@@ -122,9 +126,13 @@ class RainEntry:
         storage_owner = _resolve_storage_key(SimpleNamespace(sender_id=owner[3], launcher_id=owner[2]), {})
         locks = getattr(self.plugin, '_quiz_operation_locks', None)
         if locks is None:
-            locks = self.plugin._quiz_operation_locks = {}
+            locks = self.plugin._quiz_operation_locks = weakref.WeakValueDictionary()
         previous = None
-        async with locks.setdefault(storage_owner, asyncio.Lock()):
+        lock = locks.get(storage_owner)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[storage_owner] = lock
+        async with lock:
             state = self.valid(owner)
             if operation in {'home', 'browse', 'search', 'page'}:
                 old = state

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tomllib
 import re
 from datetime import date, datetime, timedelta
@@ -12,6 +13,19 @@ CALENDAR_FILE = (
     Path(__file__).resolve().parents[2] / "campus_core/config/teaching_calendar.toml"
 )
 CAMPUS_TIMEZONE = ZoneInfo("Asia/Shanghai")
+_CALENDAR_CACHE: tuple[str, int, int, list] | None = None
+
+
+def _load_semesters() -> list:
+    global _CALENDAR_CACHE
+    st = os.stat(CALENDAR_FILE)
+    key = str(CALENDAR_FILE.resolve())
+    cached = _CALENDAR_CACHE
+    if cached is not None and cached[0] == key and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+        return cached[3]
+    semesters = tomllib.loads(CALENDAR_FILE.read_text(encoding="utf-8"))["semesters"]
+    _CALENDAR_CACHE = (key, st.st_mtime_ns, st.st_size, semesters)
+    return semesters
 
 
 def teaching_week(target: date | datetime | None = None) -> dict:
@@ -29,7 +43,7 @@ def teaching_week(target: date | datetime | None = None) -> dict:
         "week": None,
     }
     try:
-        semesters = tomllib.loads(CALENDAR_FILE.read_text(encoding="utf-8"))["semesters"]
+        semesters = _load_semesters()
         matches = []
         for semester in semesters:
             start = date.fromisoformat(semester["start"])

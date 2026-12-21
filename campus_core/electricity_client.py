@@ -13,6 +13,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -183,6 +184,7 @@ def _room_options(rows: object) -> tuple[RoomOption, ...]:
     return tuple(RoomOption(row["id"], row["name"]) for row in rows)
 
 
+@lru_cache(maxsize=1)
 def _area_aliases() -> dict[str, dict[str, str]]:
     path = Path(__file__).with_name("config") / "electricity_area_aliases.toml"
     try:

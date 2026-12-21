@@ -34,6 +34,8 @@ class YuketangLoginCoordinator:
         if action:
             force = action == 'login' and any(word in text for word in ('重新', '再次'))
             text = f'yuketang {action}' + (' --force' if force else '')
+        elif not text.lower().startswith(('yuketang', '雨课堂', '"yuketang', "'yuketang")):
+            return False
         try:
             parts = shlex.split(text)
         except ValueError:
@@ -145,10 +147,14 @@ class YuketangLoginCoordinator:
             result = await self.call_service(ctx, spec.resolved_tool, spec.params)
             if not result.get('success') or spec.resolved_tool == 'yuketang_set_token':
                 return str(result.get('reply_text') or result.get('msg') or '操作未完成')
-        elapsed = time.monotonic() - self.last_login.get(sender, -1000)
+        now_mono = time.monotonic()
+        if len(self.last_login) > 128:
+            cutoff = now_mono - 300
+            self.last_login = {k: v for k, v in self.last_login.items() if v > cutoff}
+        elapsed = now_mono - self.last_login.get(sender, -1000)
         if elapsed < 30 and spec.resolved_tool != 'yuketang_account_set':
             return '登录请求过于频繁，请稍后重试；本次未启动新的登录。'
-        self.last_login[sender] = time.monotonic()
+        self.last_login[sender] = now_mono
         login_params = {'force': True} if spec.resolved_tool == 'yuketang_account_set' else spec.params
         inflight_key = f'user:{sender}:yuketang_login_inflight'
         # Write-ahead fence: a lost response or restart must not hide a remote

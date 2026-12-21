@@ -1,21 +1,11 @@
 from __future__ import annotations
 
-import base64
 import datetime as dt
-import json
-import math
-import random
 import re
 import time
-from html import unescape
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
 
-import requests
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
-
-from .time_utils import _now_dt, TimeUtilsMixin
+from .time_utils import _now_dt
 
 
 class SeatReservationMixin:

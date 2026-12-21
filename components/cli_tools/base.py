@@ -367,6 +367,8 @@ class BaseHenuTool(Tool):
             return
 
         for field in heavy_fields:
+            if field not in result:
+                continue
             result.pop(field, None)
             payload = self._make_payload_json(result)
             if len(payload) <= max_payload_chars:

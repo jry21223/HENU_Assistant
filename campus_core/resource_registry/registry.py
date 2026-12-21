@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
+from typing import Any
+
 from .models import (
     ResourceRecord,
     build_resource_id,
@@ -15,9 +17,10 @@ from .models import (
 )
 from .storage import (
     ResourceBundle,
+    _load_state_read_unlocked,
     get_resource_record,
     load_resources,
-    lookup_by_alias,
+    registry_transaction,
     upsert_resource_bundles,
 )
 
@@ -75,56 +78,64 @@ def search_resources(
     results: list[ResourceRecord] = []
     seen_ids: set[str] = set()
 
-    query_norm = re.sub(r"\s+", "", query.strip().lower()) if query else ""
+    query_norm = "".join(query.lower().split()) if query else ""
 
-    # 1. 别名索引精确匹配
-    if query_norm:
-        matched_ids = lookup_by_alias(query_norm)
-        for rid in matched_ids:
-            record = get_resource(rid)
-            if record and rid not in seen_ids:
-                if resource_type and record.resource_type != resource_type:
+    with registry_transaction():
+        state = _load_state_read_unlocked()
+        aliases_index = state["aliases"]
+        all_records = state["resources"]
+
+        # 1. 别名索引精确匹配
+        if query_norm:
+            raw_matched = aliases_index.get(query_norm, [])
+            matched_ids = raw_matched if isinstance(raw_matched, list) else []
+            for rid in matched_ids:
+                if rid in seen_ids:
                     continue
-                if not matches_campus(record.location, campus_code):
+                d = all_records.get(rid)
+                if not isinstance(d, dict):
                     continue
-                results.append(record)
+                if resource_type and d.get("resourceType", "") != resource_type:
+                    continue
+                if not matches_campus(d.get("location", {}), campus_code):
+                    continue
+                results.append(ResourceRecord.from_dict(d))
                 seen_ids.add(rid)
 
-    # 2. 全文搜索
-    all_records = load_resources()
-    for rid, d in all_records.items():
-        if rid in seen_ids:
-            continue
-        if resource_type and d.get("resourceType", "") != resource_type:
-            continue
+        # 2. 全文搜索
+        if len(results) < limit:
+            for rid, d in all_records.items():
+                if rid in seen_ids:
+                    continue
+                if resource_type and d.get("resourceType", "") != resource_type:
+                    continue
 
-        # campus_code 过滤
-        loc = d.get("location", {})
-        if not matches_campus(loc, campus_code):
-            continue
-        if building_code and loc.get("buildingCode", loc.get("building_code", "")) != building_code:
-            continue
+                # campus_code 过滤
+                loc = d.get("location", {})
+                if not matches_campus(loc, campus_code):
+                    continue
+                if building_code and loc.get("buildingCode", loc.get("building_code", "")) != building_code:
+                    continue
 
-        # 文本匹配（去空格后比较，双向：查询包含别名 或 别名包含查询）
-        if query_norm:
-            display = re.sub(r"\s+", "", (d.get("displayName", "") or "").lower())
-            canonical = re.sub(r"\s+", "", (d.get("canonicalName", "") or "").lower())
-            aliases_list = [re.sub(r"\s+", "", a.lower()) for a in (d.get("aliases", []) or [])]
-            matched = (
-                query_norm in display
-                or query_norm in canonical
-                or any(query_norm in a for a in aliases_list)
-                or any(a in query_norm for a in aliases_list if len(a) >= 2)
-            )
-            if not matched:
-                continue
+                # 文本匹配（去空格后比较，双向：查询包含别名 或 别名包含查询）
+                if query_norm:
+                    display = "".join((d.get("displayName", "") or "").lower().split())
+                    canonical = "".join((d.get("canonicalName", "") or "").lower().split())
+                    aliases_list = ["".join(a.lower().split()) for a in (d.get("aliases", []) or [])]
+                    matched = (
+                        query_norm in display
+                        or query_norm in canonical
+                        or any(query_norm in a for a in aliases_list)
+                        or any(a in query_norm for a in aliases_list if len(a) >= 2)
+                    )
+                    if not matched:
+                        continue
 
-        record = ResourceRecord.from_dict(d)
-        results.append(record)
-        seen_ids.add(rid)
+                results.append(ResourceRecord.from_dict(d))
+                seen_ids.add(rid)
 
-        if len(results) >= limit:
-            break
+                if len(results) >= limit:
+                    break
 
     return results[:limit]
 
@@ -225,3 +236,83 @@ def ensure_classroom_resource(
     )
 
     return upsert_resource(record)
+
+
+def ensure_classroom_resources(items: list[dict[str, Any]]) -> dict[str, ResourceRecord]:
+    """Batch-ensure classroom records inside one transaction and one snapshot write."""
+    if not items:
+        return {}
+    from .alias import generate_aliases, normalize_building_name, normalize_room_name
+
+    resolved: dict[str, ResourceRecord] = {}
+    new_records: list[ResourceRecord] = []
+    now = _now_iso()
+
+    with registry_transaction():
+        resources = _load_state_read_unlocked()["resources"]
+        for item in items:
+            campus_code = item["campus_code"]
+            campus_name = item["campus_name"]
+            building_code = item["building_code"]
+            building_name = item["building_name"]
+            room_id = item["room_id"]
+            room_name = item["room_name"]
+            if not all(isinstance(value, str) and value.strip()
+                       for value in (campus_code, building_code, room_id, room_name)):
+                continue
+            resource_id = build_resource_id(
+                "classroom",
+                campus_code=campus_code,
+                building_code=building_code,
+                room_id=room_id,
+            )
+            existing_dict = resources.get(resource_id)
+            if isinstance(existing_dict, dict):
+                existing = ResourceRecord.from_dict(existing_dict)
+                if (existing.resource_type != 'classroom'
+                        or existing.location.get('campusCode') != campus_code
+                        or existing.location.get('buildingCode') != building_code
+                        or existing.location.get('roomName') != room_name):
+                    continue
+                resolved[resource_id] = existing
+                continue
+            if resource_id in resolved:
+                continue
+
+            cn_building = normalize_building_name(building_name)
+            cn_room = normalize_room_name(room_name)
+            if cn_building and cn_room.startswith(cn_building):
+                cn_room = cn_room[len(cn_building):]
+            display_name = f"{campus_name} {cn_building}{cn_room}"
+            aliases_list = generate_aliases(campus_name, building_name, cn_room)
+            aliases_list.extend([room_name, cn_room, f"{cn_building}{cn_room}"])
+            record = ResourceRecord(
+                resource_id=resource_id,
+                resource_type="classroom",
+                display_name=display_name,
+                canonical_name=f"{cn_building}{cn_room}",
+                aliases=list(set(aliases_list)),
+                source={
+                    "system": "xk",
+                    "source_id": room_id,
+                    "source_room_code": room_name,
+                    "source_building_code": building_code,
+                },
+                location={
+                    "campusCode": campus_code,
+                    "campusName": campus_name,
+                    "buildingCode": building_code,
+                    "buildingName": building_name,
+                    "roomName": room_name,
+                    "capacity": item.get("capacity", 0),
+                    "typeName": item.get("type_name", ""),
+                },
+                attributes={"auto_created": True},
+                updated_at=now,
+            )
+            resolved[resource_id] = record
+            new_records.append(record)
+
+        if new_records:
+            upsert_resources(new_records)
+    return resolved

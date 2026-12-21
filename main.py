@@ -9,7 +9,9 @@ from henu_plugin.hardened_service import HardenedHenuPluginService
 
 class HenuAssistantPlugin(BasePlugin):
     async def initialize(self) -> None:
-        self.service = HardenedHenuPluginService(Path(__file__).resolve().parent)
+        self.service = HardenedHenuPluginService(
+            Path(__file__).resolve().parent, get_plugin_config=self.get_config,
+        )
         from henu_plugin.custom_events import CustomEvents
         self.custom_events = CustomEvents(self)
         self.custom_events.start()

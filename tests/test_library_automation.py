@@ -341,19 +341,18 @@ def test_strict_reservation_rejects_school_time_changes_before_submit(monkeypatc
             assert not writes
         else:
             assert len(writes) == 1
-            from Crypto.Cipher import AES
-            from Crypto.Util.Padding import unpad
+            from cryptography.hazmat.primitives import padding as sym_padding
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
             import base64
 
             day = datetime.now(ZONE).strftime("%Y%m%d")
-            payload = json.loads(
-                unpad(
-                    AES.new(
-                        (day + day[::-1]).encode(), AES.MODE_CBC, b"ZZWBKJ_ZHIHUAWEI"
-                    ).decrypt(base64.b64decode(writes[0]["aesjson"])),
-                    16,
-                )
-            )
+            decryptor = Cipher(
+                algorithms.AES((day + day[::-1]).encode()),
+                modes.CBC(b"ZZWBKJ_ZHIHUAWEI"),
+            ).decryptor()
+            padded = decryptor.update(base64.b64decode(writes[0]["aesjson"])) + decryptor.finalize()
+            unpadder = sym_padding.PKCS7(128).unpadder()
+            payload = json.loads(unpadder.update(padded) + unpadder.finalize())
             assert payload["start_time"] == "08:00" and payload["end_time"] == "10:00"
 
 

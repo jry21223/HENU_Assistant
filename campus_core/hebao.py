@@ -5,13 +5,12 @@ import hashlib
 import math
 import random
 import re
+import time
 from html import unescape
 from typing import Any
 from urllib.parse import urlencode
 
 import requests
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
 
 from henu_mcp.core.cas_session import apply_cas_cookies, extract_cas_cookies
 
@@ -53,6 +52,8 @@ class _HebaoClient:
         self.cas_return_url = "https://yzsfz.henu.edu.cn/h5/cas"
         self.token = saved_token or ""
         self.last_error = ""
+        self._token_verified_at: float = 0.0
+        self._token_verified_value: str = ""
 
         self.session = requests.Session()
         self.session.headers.update({
@@ -85,13 +86,16 @@ class _HebaoClient:
         return "".join(chars[math.floor(random.random() * len(chars))] for _ in range(length))
 
     def _encrypt_password(self, password: str, salt: str) -> str:
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
         random_prefix = self._random_string(64)
         iv_str = self._random_string(16)
-        text = random_prefix + password
-        key_bytes = salt.encode("utf-8")
-        iv_bytes = iv_str.encode("utf-8")
-        cipher = AES.new(key_bytes, AES.MODE_CBC, iv_bytes)
-        return base64.b64encode(cipher.encrypt(pad(text.encode("utf-8"), AES.block_size))).decode("utf-8")
+        text = (random_prefix + password).encode("utf-8")
+        padder = padding.PKCS7(128).padder()
+        padded = padder.update(text) + padder.finalize()
+        encryptor = Cipher(algorithms.AES(salt.encode("utf-8")), modes.CBC(iv_str.encode("utf-8"))).encryptor()
+        return base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode("utf-8")
 
     @staticmethod
     def _extract_cas_login_error(html_text: str) -> str:
@@ -149,14 +153,23 @@ class _HebaoClient:
     def _is_token_valid(self) -> bool:
         if not self.token:
             return False
+        if (
+            getattr(self, "_token_verified_value", "") == self.token
+            and (time.monotonic() - getattr(self, "_token_verified_at", 0.0)) < 5.0
+        ):
+            return True
         try:
             resp = self.session.get(
                 f"{self.base_url}/activity-registration/registrationProgress/h5Task",
                 timeout=15,
             )
             data = resp.json()
-            return (resp.status_code == 200 and isinstance(data, dict)
-                    and type(data.get("code")) is int and data["code"] == 0)
+            valid = (resp.status_code == 200 and isinstance(data, dict)
+                     and type(data.get("code")) is int and data["code"] == 0)
+            if valid:
+                self._token_verified_at = time.monotonic()
+                self._token_verified_value = self.token
+            return valid
         except Exception:
             return False
 
@@ -206,6 +219,8 @@ class _HebaoClient:
                 return False
             self.token = token
             self.session.headers["Authorization"] = token
+            self._token_verified_at = time.monotonic()
+            self._token_verified_value = token
             self._set_last_error("")
             return True
         except (requests.RequestException, ValueError, TypeError, AttributeError):
@@ -222,6 +237,7 @@ class _HebaoClient:
             return True
 
         self.token = ""
+        self._token_verified_at = 0.0
         self.session.headers.pop("Authorization", None)
 
         service_url = self.cas_return_url
@@ -231,12 +247,14 @@ class _HebaoClient:
         original_content_type = self.session.headers.pop("Content-Type", None)
 
         try:
+            step2_resp = None
             # 2) Try TGT auto-redirect first
             try:
                 resp = self.session.get(cas_auth_url, allow_redirects=True, timeout=25)
                 cas_ticket = self._extract_cas_ticket(resp.url)
                 if cas_ticket:
                     return self._exchange_cas_ticket(cas_ticket)
+                step2_resp = resp
             except Exception as exc:
                 self._set_last_error(f"访问 CAS 登录入口失败: {exc}")
 
@@ -246,11 +264,15 @@ class _HebaoClient:
                 return False
 
             # 3) Password login to CAS
-            try:
-                login_page = self.session.get(cas_auth_url, timeout=25)
-            except Exception as exc:
-                self._set_last_error(f"获取 CAS 登录页失败: {exc}")
-                return False
+            step2_text = str(getattr(step2_resp, "text", "") or "") if step2_resp is not None else ""
+            if 'name="execution"' in step2_text and 'id="pwdEncryptSalt"' in step2_text:
+                login_page = step2_resp
+            else:
+                try:
+                    login_page = self.session.get(cas_auth_url, timeout=25)
+                except Exception as exc:
+                    self._set_last_error(f"获取 CAS 登录页失败: {exc}")
+                    return False
 
             try:
                 execution_match = re.search(r'name="execution" value="(.*?)"', login_page.text)
@@ -327,6 +349,7 @@ class _HebaoClient:
                 and "authentication" in str(result.get("msg", "")).lower()
                 and self.password
             ):
+                self._token_verified_at = 0.0
                 if self.login():
                     retry_resp = self.session.get(
                         f"{self.base_url}{path}",
@@ -361,6 +384,7 @@ class _HebaoClient:
                 and "authentication" in str(result.get("msg", "")).lower()
                 and self.password
             ):
+                self._token_verified_at = 0.0
                 if self.login():
                     retry_resp = self.session.post(
                         f"{self.base_url}{path}",
@@ -814,7 +838,21 @@ class _HebaoClient:
 
 class HebaoMixin:
     def _init_hebao(self, saved_token: str | None = None, cas_cookies: dict[str, Any] | None = None) -> None:
-        self._hebao_client = _HebaoClient(self.username, self.password, saved_token, cas_cookies)
+        self._hebao_saved_token = saved_token
+        self._hebao_cas_cookies = cas_cookies
+        self._hebao_client_inst: _HebaoClient | None = None
+
+    @property
+    def _hebao_client(self) -> _HebaoClient:
+        if self._hebao_client_inst is None:
+            self._hebao_client_inst = _HebaoClient(
+                self.username, self.password, self._hebao_saved_token, self._hebao_cas_cookies
+            )
+        return self._hebao_client_inst
+
+    @_hebao_client.setter
+    def _hebao_client(self, value: _HebaoClient | None) -> None:
+        self._hebao_client_inst = value
 
     def hebao_login(self) -> bool:
         return self._hebao_client.login()

@@ -7,7 +7,6 @@ from henu_mcp.tools import server_impl as _impl
 from henu_mcp.tools import account, course, empty_classroom, library, resources, schedule, seminar, yunfz
 
 
-mcp = _impl.mcp
 NO_SUBMIT_CODE = "not_implemented"
 
 setup_account = account.setup_account
@@ -92,16 +91,17 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    server = _impl.mcp
     if args.transport in ("streamable-http", "sse"):
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
+        server.settings.host = args.host
+        server.settings.port = args.port
     if args.transport == "streamable-http":
-        mcp.settings.streamable_http_path = args.path
-        mcp.settings.stateless_http = args.stateless_http
-        mcp.settings.json_response = args.json_response
+        server.settings.streamable_http_path = args.path
+        server.settings.stateless_http = args.stateless_http
+        server.settings.json_response = args.json_response
 
     _impl._ensure_seminar_auto_signin_worker()
-    mcp.run(transport=args.transport)
+    server.run(transport=args.transport)
 
 
 if __name__ == "__main__":

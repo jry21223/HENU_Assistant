@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import uuid
+import weakref
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -16,7 +17,7 @@ from henu_mcp.core.schedule_weeks import filter_courses
 ZONE = ZoneInfo("Asia/Shanghai")
 REFRESH_INTERVAL = timedelta(days=1)
 logger = logging.getLogger(__name__)
-_account_locks: dict[tuple[int, str], asyncio.Lock] = {}
+_account_locks: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 def _timestamp(value):
@@ -82,7 +83,11 @@ async def refresh_if_due(plugin, sender, adapter, paths, now):
         return False
     key = "schedule_refresh:v1:" + hashlib.sha256(student_id.encode()).hexdigest()
     lock_key = (id(asyncio.get_running_loop()), key)
-    async with _account_locks.setdefault(lock_key, asyncio.Lock()):
+    lock = _account_locks.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _account_locks[lock_key] = lock
+    async with lock:
         guard = await _read_guard(plugin, key)
         saved = _snapshot(paths, student_id)
         generated = _timestamp((saved or {}).get("generated_at"))

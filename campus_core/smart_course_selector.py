@@ -274,57 +274,82 @@ def row_value(row: dict[str, Any], *names: str) -> Any:
 def read_excel_records(excel_path: str | Path, sheet_name: str = "2026-2027-1学期") -> list[dict[str, Any]]:
     """Read raw meeting records from the teaching-office Excel export."""
     try:
-        import pandas as pd
+        import openpyxl
     except ImportError as exc:
-        raise ImportError("读取 Excel 需要安装 pandas 和 openpyxl：pip install pandas openpyxl") from exc
+        raise ImportError("读取 Excel 需要安装 openpyxl：pip install openpyxl") from exc
 
-    raw = pd.read_excel(excel_path, sheet_name=sheet_name, header=None)
-    header_row = find_header_row(raw.values.tolist())
-    df = pd.read_excel(excel_path, sheet_name=sheet_name, header=header_row).dropna(how="all")
-    records: list[dict[str, Any]] = []
+    workbook = openpyxl.load_workbook(excel_path, read_only=True, data_only=True)
+    try:
+        sheet = workbook[sheet_name]
+        rows_iter = sheet.iter_rows(values_only=True)
+        prefix_rows: list[list[Any]] = []
+        headers: list[Any] | None = None
+        header_row = 0
+        required = {"课程", "周次", "星期", "节次", "任课教师"}
+        for row_index, raw_row in enumerate(rows_iter):
+            row_list = list(raw_row)
+            if required.issubset({text(cell) for cell in row_list}):
+                headers = row_list
+                header_row = row_index
+                break
+            prefix_rows.append(row_list)
+        if headers is None:
+            find_header_row(prefix_rows)
+            return []
 
-    for index, row_obj in df.iterrows():
-        row = {str(key).strip(): value for key, value in row_obj.items()}
-        course_code, course_name = parse_bracket_value(row_value(row, "课程"))
-        if not course_name or course_name == "课程":
-            continue
-        teacher_id, teacher_name = parse_bracket_value(row_value(row, "任课教师"))
-        week_start, week_end, week_range = parse_week_range(row_value(row, "周次"))
-        weekday_no, weekday_name = parse_weekday(row_value(row, "星期"))
-        start_section, end_section, section_text = parse_sections(row_value(row, "节次"), row_value(row, "连上节数"))
-        location = text(row_value(row, "上课地点"))
-        if location == "282":
-            location = ""
-        class_name = text(row_value(row, "上课班级名称", "上课班组"))
-        credit_text = text(row_value(row, "学分"))
-        records.append(
-            {
-                "campus": text(row_value(row, "校区")),
-                "department": text(row_value(row, "承担单位")),
-                "course_code": course_code,
-                "course_name": course_name,
-                "credit": float(credit_text) if re.fullmatch(r"\d+(\.\d+)?", credit_text) else None,
-                "teaching_class_no": text(row_value(row, "上课班号")),
-                "teacher_id": teacher_id,
-                "teacher_name": teacher_name,
-                "class_name": class_name,
-                "time_block": {
-                    "weekday_no": weekday_no,
-                    "weekday_name": weekday_name,
-                    "start_section": start_section,
-                    "end_section": end_section,
-                    "section_text": section_text,
-                    "week_range": week_range,
-                    "week_start": week_start,
-                    "week_end": week_end,
-                    "odd_even": parse_odd_even(row_value(row, "单双周")),
-                    "location": location,
-                    "source_row": int(index) + header_row + 2,
-                },
-                "source_row": int(index) + header_row + 2,
+        header_names = [str(key).strip() if key is not None else "" for key in headers]
+        records: list[dict[str, Any]] = []
+        for offset, raw_row in enumerate(rows_iter, start=1):
+            if not any(cell is not None and cell != "" for cell in raw_row):
+                continue
+            row = {
+                header_names[col]: value
+                for col, value in enumerate(raw_row)
+                if col < len(header_names) and header_names[col]
             }
-        )
-    return records
+            source_row = header_row + offset + 1
+            course_code, course_name = parse_bracket_value(row_value(row, "课程"))
+            if not course_name or course_name == "课程":
+                continue
+            teacher_id, teacher_name = parse_bracket_value(row_value(row, "任课教师"))
+            week_start, week_end, week_range = parse_week_range(row_value(row, "周次"))
+            weekday_no, weekday_name = parse_weekday(row_value(row, "星期"))
+            start_section, end_section, section_text = parse_sections(row_value(row, "节次"), row_value(row, "连上节数"))
+            location = text(row_value(row, "上课地点"))
+            if location == "282":
+                location = ""
+            class_name = text(row_value(row, "上课班级名称", "上课班组"))
+            credit_text = text(row_value(row, "学分"))
+            records.append(
+                {
+                    "campus": text(row_value(row, "校区")),
+                    "department": text(row_value(row, "承担单位")),
+                    "course_code": course_code,
+                    "course_name": course_name,
+                    "credit": float(credit_text) if re.fullmatch(r"\d+(\.\d+)?", credit_text) else None,
+                    "teaching_class_no": text(row_value(row, "上课班号")),
+                    "teacher_id": teacher_id,
+                    "teacher_name": teacher_name,
+                    "class_name": class_name,
+                    "time_block": {
+                        "weekday_no": weekday_no,
+                        "weekday_name": weekday_name,
+                        "start_section": start_section,
+                        "end_section": end_section,
+                        "section_text": section_text,
+                        "week_range": week_range,
+                        "week_start": week_start,
+                        "week_end": week_end,
+                        "odd_even": parse_odd_even(row_value(row, "单双周")),
+                        "location": location,
+                        "source_row": source_row,
+                    },
+                    "source_row": source_row,
+                }
+            )
+        return records
+    finally:
+        workbook.close()
 
 
 def build_time_summary(blocks: list[dict[str, Any]]) -> str:
@@ -412,8 +437,7 @@ def parse_time_blocks(option: dict[str, Any]) -> list[dict[str, Any]]:
         return []
 
 
-def option_matches_user_class(option: dict[str, Any], user_class: str) -> bool:
-    user = parse_user_class(user_class)
+def _option_matches_parsed_user(option: dict[str, Any], user: dict[str, str]) -> bool:
     if not user["grade"]:
         return False
     applicable = split_list(option.get("applicable_classes", ""))
@@ -422,6 +446,10 @@ def option_matches_user_class(option: dict[str, Any], user_class: str) -> bool:
         or f"{user['grade']}级全体" in applicable
         or f"{user['grade']}{user['major']}专业全体" in applicable
     )
+
+
+def option_matches_user_class(option: dict[str, Any], user_class: str) -> bool:
+    return _option_matches_parsed_user(option, parse_user_class(user_class))
 
 
 def week_overlap(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -715,9 +743,12 @@ class HenuSmartCourseSelector:
         include_common: bool = True,
         allow_unscheduled: bool = True,
     ) -> list[dict[str, Any]]:
+        user = parse_user_class(user_class)
+        if not user["grade"]:
+            return []
         result: list[dict[str, Any]] = []
         for option in self.course_options:
-            if not option_matches_user_class(option, user_class):
+            if not _option_matches_parsed_user(option, user):
                 continue
             if not include_common and (option.get("is_grade_common") == "是" or option.get("is_grade_common") is True):
                 continue
@@ -740,42 +771,99 @@ class HenuSmartCourseSelector:
         include_common: bool = True,
         top_k: int = 3,
         max_combinations: int = 200_000,
+        candidates: list[dict[str, Any]] | None = None,
     ) -> list[PlanResult]:
         preferences = preferences or {}
-        candidates = self.filter_options_for_class(
-            user_class,
-            include_common=include_common,
-            allow_unscheduled=preferences.get("allow_unscheduled", True),
-        )
+        if candidates is None:
+            candidates = self.filter_options_for_class(
+                user_class,
+                include_common=include_common,
+                allow_unscheduled=preferences.get("allow_unscheduled", True),
+            )
         groups = sorted(self.group_by_course(candidates).items(), key=lambda item: len(item[1]))
         if not groups:
             return [PlanResult(0, [], [], [f"未找到班级 {user_class} 的匹配课程。"])]
+
+        like_early8 = preferences.get("like_early8")
+        avoid_evening = preferences.get("avoid_evening")
+        compact_days = bool(preferences.get("compact_days"))
+        target_days = int(preferences.get("target_days", 3))
+        unscheduled_penalty = -1 if preferences.get("allow_unscheduled", True) else -50
+
+        def score_from_blocks(items: list[dict[str, Any]], block_lists: list[list[dict[str, Any]]]) -> tuple[float, list[int]]:
+            score = 0.0
+            days_set: set[int] = set()
+            by_day: dict[int, list[tuple[int, int]]] = {}
+            for opt, blocks in zip(items, block_lists):
+                for block in blocks:
+                    start = block.get("start_section")
+                    if start == 1:
+                        if like_early8 is True:
+                            score += 8
+                        elif like_early8 is False:
+                            score -= 8
+                    if isinstance(start, int) and start >= 9 and avoid_evening:
+                        score -= 5
+                    day = block.get("weekday_no")
+                    if not day:
+                        score += unscheduled_penalty
+                    else:
+                        days_set.add(int(day))
+                        if compact_days:
+                            end = block.get("end_section")
+                            if isinstance(day, int) and isinstance(start, int) and isinstance(end, int):
+                                by_day.setdefault(day, []).append((start, end))
+                if opt.get("has_unscheduled") == "否":
+                    score += 1
+            days = sorted(days_set)
+            if compact_days:
+                score -= 10 * max(0, len(days) - target_days)
+                score += 3 * max(0, 5 - len(days))
+                penalty = 0
+                for slots in by_day.values():
+                    last_end = None
+                    for start, end in sorted(slots):
+                        if last_end is not None and start > last_end + 1:
+                            penalty += start - last_end - 1
+                        last_end = max(last_end or end, end)
+                score -= 1.5 * penalty
+            return score, days
+
+        # Pre-parse time blocks and pre-sort each course group once outside backtracking.
+        prepared_groups: list[list[tuple[dict[str, Any], list[dict[str, Any]]]]] = []
+        for _, options in groups:
+            entries = [(opt, parse_time_blocks(opt)) for opt in options]
+            entries.sort(key=lambda pair: score_from_blocks([pair[0]], [pair[1]])[0], reverse=True)
+            prepared_groups.append(entries)
 
         best: list[PlanResult] = []
         warnings: list[str] = []
         explored = 0
 
-        def add_result(chosen: list[dict[str, Any]]) -> None:
-            best.append(PlanResult(score_schedule(chosen, preferences), active_days(chosen), chosen[:], warnings[:]))
+        def add_result(chosen: list[dict[str, Any]], chosen_blocks: list[list[dict[str, Any]]]) -> None:
+            score, days = score_from_blocks(chosen, chosen_blocks)
+            best.append(PlanResult(score, days, chosen[:], warnings[:]))
             best.sort(key=lambda item: item.score, reverse=True)
             del best[top_k:]
 
-        def backtrack(index: int, chosen: list[dict[str, Any]]) -> None:
+        def backtrack(index: int, chosen: list[dict[str, Any]], chosen_blocks: list[list[dict[str, Any]]]) -> None:
             nonlocal explored
             if explored >= max_combinations:
                 return
-            if index == len(groups):
+            if index == len(prepared_groups):
                 explored += 1
-                add_result(chosen)
+                add_result(chosen, chosen_blocks)
                 return
-            for option in sorted(groups[index][1], key=lambda item: score_schedule([item], preferences), reverse=True):
-                if any(options_conflict(option, selected) for selected in chosen):
+            for option, blocks in prepared_groups[index]:
+                if any(blocks_conflict(a, b) for selected_blocks in chosen_blocks for a in blocks for b in selected_blocks):
                     continue
                 chosen.append(option)
-                backtrack(index + 1, chosen)
+                chosen_blocks.append(blocks)
+                backtrack(index + 1, chosen, chosen_blocks)
                 chosen.pop()
+                chosen_blocks.pop()
 
-        backtrack(0, [])
+        backtrack(0, [], [])
         if explored >= max_combinations:
             warnings.append(f"搜索达到 max_combinations={max_combinations}，结果可能不是全局最优。")
         if not best:
@@ -900,6 +988,7 @@ def build_smart_course_selection_response(
                 include_common=include_common,
                 top_k=max(1, int(top_k or 3)),
                 max_combinations=max(1, int(max_combinations or 200_000)),
+                candidates=candidates,
             )
         elif selected_mode not in {"filter", "options"}:
             return failure_response(f"不支持的 mode: {selected_mode}", mode=selected_mode)

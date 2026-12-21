@@ -6,6 +6,12 @@ import re
 from henu_mcp.core.teaching_calendar import teaching_week
 
 
+_WEEK_TRANS = str.maketrans({'，': ',', '、': ',', '～': '-', '~': '-', '—': '-', '–': '-', '至': '-', '（': '(', '）': ')'})
+_PLAIN_WEEKS_RE = re.compile(r'\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*')
+_TIME_SPLIT_RE = re.compile(r'(?:星期)?[一二三四五六日天][\[【]')
+_WEEK_RULE_RE = re.compile(r'(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)(?:\(?([单双])\)?)?周(?:\(?([单双])周?\)?)?')
+
+
 def course_weeks(course: dict) -> set[int] | None:
     weeks = course.get('weeks')
     if isinstance(weeks, list):
@@ -14,14 +20,14 @@ def course_weeks(course: dict) -> set[int] | None:
         return None
     explicit = next((str(course[key]) for key in ('week_range', 'weekExpr', 'weeks', 'week') if course.get(key) not in (None, '', [])), '')
     text = explicit or str(course.get('time') or '')
-    text = re.sub(r'\s+', '', text).translate(str.maketrans({'，': ',', '、': ',', '～': '-', '~': '-', '—': '-', '–': '-', '至': '-', '（': '(', '）': ')'}))
-    if explicit and re.fullmatch(r'\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*', text):
+    text = ''.join(text.split()).translate(_WEEK_TRANS)
+    if explicit and _PLAIN_WEEKS_RE.fullmatch(text):
         text += '周'
     # The time field appends weekday/period/location after the week rule.
     # Validate the entire rule, so unknown qualifiers cannot silently disappear.
     if not explicit:
-        text = re.split(r'(?:星期)?[一二三四五六日天][\[【]', text, maxsplit=1)[0]
-    match = re.fullmatch(r'(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)(?:\(?([单双])\)?)?周(?:\(?([单双])周?\)?)?', text)
+        text = _TIME_SPLIT_RE.split(text, maxsplit=1)[0]
+    match = _WEEK_RULE_RE.fullmatch(text)
     if match is None:
         return None
     expression, before, after = match.groups()

@@ -32,7 +32,9 @@ async def saved_session(plugin, sender, expected_pin=""):
 
     # Keep the user's existing transaction lock through query/notification so a
     # concurrent account rebind cannot change the owner midway. Never save.
-    adapter = PluginStorageAdapter(plugin, sender)
+    adapter = PluginStorageAdapter(
+        plugin, sender, read_only=True, keys=("profile", "library_cookie", "login_attempt")
+    )
     try:
         paths = await adapter.load_all()
         profile = json.loads(paths.profile_file.read_text())

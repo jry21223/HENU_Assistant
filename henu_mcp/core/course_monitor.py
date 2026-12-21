@@ -37,9 +37,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_WS_RE = re.compile(r"\s+")
+_INT_RE = re.compile(r"-?\d+")
+
+
 def _now_iso() -> str:
     try:
-        return datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
+        return datetime.now(_SHANGHAI_TZ).isoformat()
     except Exception:
         return datetime.now().isoformat()
 
@@ -47,16 +52,16 @@ def _now_iso() -> str:
 def _text(value: Any) -> str:
     if value is None:
         return ""
-    return re.sub(r"\s+", " ", str(value)).strip()
+    return _WS_RE.sub(" ", str(value)).strip()
 
 
 def _compact(value: Any) -> str:
-    return re.sub(r"\s+", "", str(value or "")).lower()
+    return "".join(str(value or "").split()).lower()
 
 
 def _parse_int(value: Any) -> int | None:
     text = _text(value)
-    match = re.search(r"-?\d+", text)
+    match = _INT_RE.search(text)
     return int(match.group(0)) if match else None
 
 
@@ -249,7 +254,20 @@ def match_target(row: dict[str, Any], target: dict[str, Any]) -> tuple[bool, lis
         if expected:
             reasons.append(f"{target_field}={expected}")
 
-    haystack = _compact(CourseAvailability(**{k: row.get(k) for k in CourseAvailability.__dataclass_fields__ if k != "raw_cells"}, raw_cells=row.get("raw_cells") or []).searchable_text())
+    haystack = _compact(
+        " ".join(
+            [
+                str(row.get("course_id") or ""),
+                str(row.get("course_name") or ""),
+                str(row.get("section_code") or ""),
+                str(row.get("class_name") or ""),
+                str(row.get("teacher") or ""),
+                str(row.get("time_text") or ""),
+                str(row.get("location") or ""),
+                " ".join(row.get("raw_cells") or []),
+            ]
+        )
+    )
     for keyword in target.get("keywords") or []:
         keyword_text = _compact(keyword)
         if keyword_text and keyword_text not in haystack:
@@ -293,7 +311,19 @@ def evaluate_alerts(matches: list[dict[str, Any]], state: dict[str, Any] | None 
     current_items: dict[str, Any] = {}
     alerts: list[dict[str, Any]] = []
     for match in matches:
-        key = str(match.get("section_code") or match.get("key") or CourseAvailability(**{k: match.get(k) for k in CourseAvailability.__dataclass_fields__ if k != "raw_cells"}, raw_cells=match.get("raw_cells") or []).key)
+        key = str(
+            match.get("section_code")
+            or match.get("key")
+            or "|".join(
+                [
+                    str(match.get("course_id") or ""),
+                    str(match.get("course_name") or ""),
+                    str(match.get("section_code") or ""),
+                    str(match.get("teacher") or ""),
+                    str(match.get("class_name") or ""),
+                ]
+            )
+        )
         available = match.get("available")
         previous = previous_items.get(key) if isinstance(previous_items, dict) else None
         previous_available = previous.get("available") if isinstance(previous, dict) else None

@@ -126,13 +126,11 @@ class HardenedHenuPluginService(_base.HenuPluginService):
 
     @staticmethod
     def _schedule_revision(paths: Any) -> str:
-        candidates = []
         if paths is not None:
             path = getattr(paths, "schedule_file", None)
             if isinstance(path, Path) and path.exists():
-                stat = path.stat()
-                candidates.append(f"{stat.st_mtime_ns}:{stat.st_size}")
-        return "|".join(candidates) or "none"
+                return hashlib.blake2b(path.read_bytes(), digest_size=16).hexdigest()
+        return "none"
 
     def _restore_schedule_from_storage(self) -> Any:
         paths = _base.get_current_user_paths()
@@ -141,14 +139,8 @@ class HardenedHenuPluginService(_base.HenuPluginService):
         schedule_files = list(paths.output_dir.glob("schedule_clean_*.json"))
         if not schedule_files and paths.schedule_file.exists():
             try:
-                schedule_data = json.loads(
-                    paths.schedule_file.read_text(encoding="utf-8")
-                )
                 target = paths.output_dir / "schedule_clean_latest.json"
-                target.write_text(
-                    json.dumps(schedule_data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+                target.write_bytes(paths.schedule_file.read_bytes())
             except Exception:
                 pass
         return paths

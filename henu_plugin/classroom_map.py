@@ -239,7 +239,7 @@ def render_classroom_map(result):
     metadata.add_text('Title', title)
     metadata.add_text('View', 'floor-directory')
     metadata.add_text('CatalogUncovered', '、'.join(uncovered))
-    image.save(output, 'PNG', optimize=True, pnginfo=metadata)
+    image.save(output, 'PNG', compress_level=6, pnginfo=metadata)
     return output.getvalue()
 
 
@@ -300,55 +300,3 @@ def source_duration(result):
         age, ttl = proof.get('ageSeconds'), proof.get('ttlSeconds')
         durations.append(max(0, ttl - age) if type(age) in (int, float) and type(ttl) in (int, float) else 300)
     return min([300, *durations])
-
-
-def remember_details(plugin, owner, result, *, expires=None):
-    from henu_plugin.qq_cards import result_card
-    details = getattr(plugin, '_classroom_details', None)
-    if details is None:
-        details = plugin._classroom_details = OrderedDict()
-    details[owner] = (expires if expires is not None else time.monotonic() + source_duration(result), result_card({**result, '_qq_full_classroom_list': True}).pages())
-    details.move_to_end(owner)
-    while len(details) > 128:
-        details.popitem(last=False)
-
-
-async def handle_classroom_details(plugin, ctx, text):
-    if text not in {'教室清单', '查看教室清单', '完整教室清单'}:
-        return False
-    if getattr(ctx, 'is_prevent_postorder', False):
-        return True
-    from henu_plugin.qq_cards import scope, card_chain, cache, text_card
-    owner = scope(str(await ctx.get_bot_uuid() or ''), ctx.event)
-    row = getattr(plugin, '_classroom_details', {}).get(owner)
-    ctx.prevent_default()
-    ctx.prevent_postorder()
-    if not row or row[0] <= time.monotonic():
-        await ctx.reply(card_chain(text_card('查询结果已过期', '请先重新查询空教室，再查看清单。')[0]))
-        return True
-    cache(plugin).put(owner, row[1], expires=row[0])
-    await ctx.reply(card_chain(row[1][0]))
-    return True
-
-
-async def reply_classroom_map(plugin, ctx, staged, owner, footer=''):
-    if not isinstance(staged, dict) or staged.get('owner') != list(owner) or not staged.get('classroom_ref'):
-        return False
-    from henu_plugin.presentation import presentations
-    from henu_plugin.qq_cards import card_chain
-    from langbot_plugin.api.entities.builtin.platform.message import Image, MessageChain
-    try:
-        asset = presentations(plugin).asset(owner, ctx.query_id, staged['classroom_ref'])
-    except ValueError:
-        from henu_plugin.qq_cards import text_card
-        await ctx.reply(card_chain(text_card('查询结果已过期', '请重新查询空教室。')[0]))
-        return True
-    failed = False
-    if asset.image:
-        try:
-            await ctx.reply(MessageChain([Image(base64=asset.image)]))
-        except Exception:
-            failed = True  # Delivery may have succeeded; do not resend the image.
-    page = (asset.fallback if failed else asset.card).pages()[0]
-    await ctx.reply(card_chain(page + ('\n\n' + footer if footer else '')))
-    return True

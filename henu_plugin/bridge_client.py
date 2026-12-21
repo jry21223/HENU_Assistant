@@ -18,6 +18,7 @@ import secrets
 import shlex
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -25,11 +26,16 @@ from urllib.parse import urlsplit
 import requests
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from henu_plugin.kit_client import read_env_file
+
+_ORIG_POST = requests.post
+_THREAD_LOCAL = threading.local()
+
 KEY_INFO = b"henu-bridge-v1:"
 DEFAULT_TIMEOUT = 3.0
 TS_WINDOW_SECONDS = 300
 ENV_FILE = Path(__file__).resolve().parents[1] / '.env'
-_SEEN_RESPONSES: dict[str, float] = {}
+_SEEN_RESPONSES: OrderedDict[str, float] = OrderedDict()
 _REPLAY_LOCK = threading.Lock()
 
 
@@ -39,15 +45,8 @@ class BridgeError(RuntimeError):
 
 def bridge_settings() -> dict[str, str] | None:
     """未配置时返回 None——桥是可选增强，不影响本地命令成功。"""
-    values = {}
     try:
-        for line in ENV_FILE.read_text(encoding='utf-8').splitlines():
-            key, sep, raw = line.partition('=')
-            if sep and key.strip() in {'HENU_BRIDGE_URL', 'HENU_BRIDGE_SECRET'}:
-                parts = shlex.split(raw, comments=True)
-                values[key.strip()] = parts[0] if parts else ''
-    except FileNotFoundError:
-        pass
+        values = read_env_file(ENV_FILE, {'HENU_BRIDGE_URL', 'HENU_BRIDGE_SECRET'})
     except (OSError, ValueError) as exc:
         raise BridgeError('桥配置文件无法读取或格式错误') from exc
     url = os.environ.get("HENU_BRIDGE_URL", values.get('HENU_BRIDGE_URL', '')).strip().rstrip("/")
@@ -106,13 +105,24 @@ def _open(secret: str, path: str, body: bytes) -> dict[str, Any]:
     fingerprint = hashlib.sha256(body).hexdigest()
     now = time.time()
     with _REPLAY_LOCK:
-        for key, deadline in list(_SEEN_RESPONSES.items()):
-            if deadline < now:
-                del _SEEN_RESPONSES[key]
+        while _SEEN_RESPONSES:
+            oldest_key, oldest_deadline = next(iter(_SEEN_RESPONSES.items()))
+            if oldest_deadline < now:
+                _SEEN_RESPONSES.popitem(last=False)
+            else:
+                break
         if fingerprint in _SEEN_RESPONSES or len(_SEEN_RESPONSES) >= 10000:
             raise BridgeError('桥响应重复或重放窗口已满')
         _SEEN_RESPONSES[fingerprint] = ts + TS_WINDOW_SECONDS
     return result
+
+
+def _pooled_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_LOCAL.session = session
+    return session
 
 
 def call(path: str, payload: dict[str, Any], timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
@@ -121,7 +131,8 @@ def call(path: str, payload: dict[str, Any], timeout: float = DEFAULT_TIMEOUT) -
         raise BridgeError("桥未配置（HENU_BRIDGE_URL / HENU_BRIDGE_SECRET）")
     body = _seal(settings["secret"], path, payload)
     try:
-        response = requests.post(
+        poster = _pooled_session().post if requests.post is _ORIG_POST else requests.post
+        response = poster(
             settings["url"] + path, data=body,
             headers={"Content-Type": "application/json"},
             timeout=timeout,
@@ -147,10 +158,6 @@ def push_config(openid: str, sanitized_config: dict[str, Any], timeout: float = 
 
 def fetch_status(openid: str, timeout: float = 2.5) -> dict[str, Any]:
     return call("/v1/status", {"openid": openid}, timeout=timeout)
-
-
-def login_start(openid: str, timeout: float = 12.0) -> dict[str, Any]:
-    return call("/v1/login/start", {"openid": openid}, timeout=timeout)
 
 
 def login_password(openid: str, account: str, password: str, timeout: float = 10.0) -> dict[str, Any]:
