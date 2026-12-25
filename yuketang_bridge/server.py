@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any
 
+from yuketang_bridge.config_adapter import redact_extras
 from yuketang_bridge.protocol import ProtocolError, ReplayWindow, open_envelope, seal_envelope
+from yuketang_bridge.rain_auth import QrLoginManager, verify_cookie
 from yuketang_bridge.state import BridgeState
 
 MAX_BODY_BYTES = 1_000_000
@@ -16,6 +19,8 @@ def create_server(
     port: int,
     secret: str,
     state: BridgeState,
+    *,
+    qr_login: QrLoginManager | None = None,
 ) -> ThreadingHTTPServer:
     if not secret or len(secret.encode("utf-8")) < 16:
         raise ValueError("Bridge secret must be at least 16 bytes")
@@ -30,12 +35,44 @@ def create_server(
         if path == "/v1/status":
             return state.status(openid)
         if path == "/v1/login/start":
-            return state.start_login(openid, mode="qr")
+            if qr_login is not None:
+                return qr_login.start(openid, state.get_domain(openid), mode="qrcode")
+            return state.start_login(openid, mode="qrcode")
         if path == "/v1/login/password":
-            # Never log account or password!
+            # Never bypass CAPTCHAs or log account/password!
+            if qr_login is not None:
+                return qr_login.start(openid, state.get_domain(openid), mode="password_qr_fallback")
             return state.start_login(openid, mode="password")
         if path == "/v1/login/result":
             return state.login_result(str(payload.get("session_id") or "").strip())
+        if path == "/v1/session/set":
+            if not openid:
+                return {"ok": False, "error_code": "invalid_request", "msg": "missing openid"}
+            domain = str(payload.get("domain") or state.get_domain(openid)).strip()
+            cookie_text = str(payload.get("cookie") or "").strip()
+            if payload.get("skip_verify") is True:
+                return {"ok": False, "error_code": "verification_required", "msg": "Cookie 导入必须经过官方接口核验"}
+            verified = verify_cookie(domain, cookie_text)
+            if not verified.get("ok"):
+                return verified
+            state.set_cookie(
+                openid,
+                {
+                    "cookie": verified["cookie"],
+                    "username": verified["username"],
+                    "user_id": verified.get("user_id"),
+                    "domain": verified["domain"],
+                    "expires_ms": int(payload.get("expires_ms") or 0),
+                    "expires_at": str(payload.get("expires_at") or ""),
+                    "updated_at": time.time(),
+                },
+            )
+            return {
+                "ok": True,
+                "username": verified["username"],
+                "domain": verified["domain"],
+                "logged_in": True,
+            }
         if path == "/v1/logout":
             return state.logout(openid)
         if path == "/v1/lease/acquire":
@@ -63,6 +100,10 @@ def create_server(
             )
         if path == "/v1/task/status":
             return state.get_task(openid, str(payload.get("task_id") or "").strip())
+        if path == "/v1/task/list":
+            return state.list_tasks(openid)
+        if path == "/v1/task/cancel":
+            return state.cancel_task(openid, str(payload.get("task_id") or "").strip())
         if path == "/v1/task/update":
             return state.update_task(
                 openid,
@@ -75,6 +116,11 @@ def create_server(
                 last_error=str(payload.get("last_error") or ""),
                 receipt=payload.get("receipt") if isinstance(payload.get("receipt"), dict) else None,
             )
+        if path == "/v1/extras/get":
+            return {"ok": True, "extras": redact_extras(state.get_extras())}
+        if path == "/v1/extras/set":
+            extras = payload.get("extras")
+            return state.set_extras(extras if isinstance(extras, dict) else {})
         return {"ok": False, "error_code": "unknown_route", "msg": "unknown endpoint"}
 
     known_paths = {
@@ -83,17 +129,21 @@ def create_server(
         "/v1/login/start",
         "/v1/login/password",
         "/v1/login/result",
+        "/v1/session/set",
         "/v1/logout",
         "/v1/lease/acquire",
         "/v1/lease/release",
         "/v1/task/submit",
         "/v1/task/status",
+        "/v1/task/list",
+        "/v1/task/cancel",
         "/v1/task/update",
+        "/v1/extras/get",
+        "/v1/extras/set",
     }
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
-            # Suppress default stderr logging to avoid leaking query metadata.
             pass
 
         def _send_json(self, code: int, body: bytes) -> None:

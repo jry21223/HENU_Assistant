@@ -404,3 +404,227 @@ def test_quiz_worker_failure_marks_failed_and_releases_lease(tmp_path: Path):
     # Lease released cleanly so operator can inspect/recover.
     status = state.status("user-4002")
     assert status["leases"] == []
+
+
+def test_config_adapter_has_required_upstream_sections_and_redacts_secrets():
+    from yuketang_bridge.config_adapter import redact_extras
+
+    cfg = yuketang_config.default_config()
+    extras = {
+        "send": {"services": [{"name": "feishu", "enabled": True, "type": "feishu", "appSecret": "top-secret"}]},
+        "llm": {"models": [{"name": "m1", "enabled": True, "type": "compatible", "baseURL": "https://api.example/v1", "apiKey": "sk-secret", "model": "gpt"}]},
+        "util": {"timezone": "Asia/Shanghai", "threads": 8, "timeout": 20},
+    }
+    out = build_upstream_config({"qq-12345678": cfg}, extras=extras)
+    assert set(out.keys()) == {"yuketang", "send", "llm", "util"}
+    assert out["util"] == {"timezone": "Asia/Shanghai", "threads": 8, "timeout": 20}
+    assert out["llm"]["threads"] == 5 and out["llm"]["timeout"] == 180
+
+    redacted = redact_extras(extras)
+    dumped = json.dumps(redacted)
+    assert "top-secret" not in dumped
+    assert "sk-secret" not in dumped
+    assert redacted["send"]["services"][0]["appSecret_set"] is True
+    assert redacted["llm"]["models"][0]["apiKey_set"] is True
+
+
+def test_session_set_task_list_cancel_and_extras_endpoints(bridge_server, monkeypatch):
+    import yuketang_bridge.server as bridge_server_mod
+
+    url, state, _ = bridge_server
+
+    # skip_verify=True is strictly rejected
+    denied = _rpc(url, "/v1/session/set", {
+        "openid": "u-sess", "domain": "www.yuketang.cn",
+        "cookie": "sessionid=abc;", "skip_verify": True,
+    })
+    assert denied["ok"] is False
+    assert denied["error_code"] == "verification_required"
+
+    monkeypatch.setattr(
+        bridge_server_mod,
+        "verify_cookie",
+        lambda domain, cookie: {
+            "ok": True, "domain": domain, "cookie": cookie,
+            "username": "测试同学", "user_id": 42,
+        },
+    )
+    ok = _rpc(url, "/v1/session/set", {
+        "openid": "u-sess", "domain": "www.yuketang.cn",
+        "cookie": "sessionid=fake-session;",
+    })
+    assert ok["ok"] is True and ok["logged_in"] is True and ok["username"] == "测试同学"
+
+    st = _rpc(url, "/v1/status", {"openid": "u-sess"})
+    assert st["logged_in"] is True
+    assert st["cookie"]["username"] == "测试同学"
+
+    # Task list & cancel queued task
+    sub = _rpc(url, "/v1/task/submit", {
+        "openid": "u-sess", "classroom_id": "1", "assessment_type": "quiz", "assessment_id": "2",
+    })
+    tid = sub["task"]["task_id"]
+    listed = _rpc(url, "/v1/task/list", {"openid": "u-sess"})
+    assert [t["task_id"] for t in listed["tasks"]] == [tid]
+    cancelled = _rpc(url, "/v1/task/cancel", {"openid": "u-sess", "task_id": tid})
+    assert cancelled["ok"] is True and cancelled["task"]["status"] == "cancelled"
+    assert state.status("u-sess")["leases"] == []
+
+    # Extras set/get never expose raw secrets
+    saved = _rpc(url, "/v1/extras/set", {
+        "extras": {
+            "send": {"services": [{"name": "dingtalk", "enabled": True, "appSecret": "ding-secret"}]},
+            "llm": {"models": [{"name": "openai", "enabled": True, "baseURL": "https://x.invalid/v1", "apiKey": "key-xyz", "model": "m"}]},
+        }
+    })
+    assert saved["ok"] is True
+    assert "ding-secret" not in json.dumps(saved)
+    assert "key-xyz" not in json.dumps(saved)
+    got = _rpc(url, "/v1/extras/get", {})
+    assert got["extras"]["llm"]["models"][0]["apiKey_set"] is True
+    assert _rpc(url, "/v1/status", {"openid": "u-sess"})["capabilities"]["llm_configured"] is True
+
+
+def test_daemon_supervisor_exports_config_and_cookie(tmp_path: Path):
+    from yuketang_bridge.daemon_runner import DaemonSupervisor
+
+    daemon_dir = tmp_path / "daemon"
+    daemon_dir.mkdir()
+    (daemon_dir / "main.py").write_text("# stub\n", encoding="utf-8")
+    state = BridgeState(tmp_path / "state", daemon_dir=daemon_dir)
+    cfg = yuketang_config.default_config()
+    cfg["enabled"] = True
+    state.push_config("qq-99887766", cfg)
+    state.set_cookie("qq-99887766", {
+        "cookie": "sessionid=abc;csrftoken=def;",
+        "username": "张三",
+        "expires_ms": 1900000000000,
+        "domain": "www.yuketang.cn",
+    })
+    sup = DaemonSupervisor(state, daemon_dir)
+    digest, active = sup.sync_files()
+    assert len(digest) == 64
+    assert active == 1
+    exported = json.loads((daemon_dir / "config.json").read_text(encoding="utf-8"))
+    assert "util" in exported and "llm" in exported and "send" in exported
+    cookie_file = daemon_dir / "data" / "cookie" / "cookie_henu-99887766.txt"
+    lines = cookie_file.read_text(encoding="utf-8").splitlines()
+    assert lines == ["sessionid=abc;csrftoken=def;", "1900000000000", "张三"]
+    assert (cookie_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_quiz_worker_supports_rainquiz_paper_revision_and_cached_skip(tmp_path: Path):
+    from types import SimpleNamespace
+    from yuketang_bridge.quiz_worker import QuizTakeoverWorker
+
+    class RealShapeClient:
+        def __init__(self):
+            self.saved_payload = None
+            self.cache = {"9001": ["A"]}
+
+        def show(self):
+            return {"success": True, "quiz": {
+                "status": 1, "question_count": 2,
+                "saved_count": len(self.cache), "paper_revision": "paper-rev-1",
+            }}
+
+        def snapshot(self):
+            return SimpleNamespace(cache=dict(self.cache))
+
+        def question(self, idx):
+            pid = "9001" if idx == 1 else "9002"
+            return {"success": True, "question": {"problem_id": pid, "number": idx, "type": "MultipleChoice"}}
+
+        def save(self, revision, answers_json):
+            assert revision == "paper-rev-1"
+            self.saved_payload = json.loads(answers_json)
+            self.cache.update(self.saved_payload)
+            return {"success": True}
+
+    state = BridgeState(tmp_path / "state")
+    client = RealShapeClient()
+    called = []
+    res = QuizTakeoverWorker(state).run_once(
+        openid="u-real-shape", classroom_id="10", quiz_id="20",
+        quiz_client=client, answer_provider=lambda q: (called.append(q["problem_id"]) or ["B"]),
+    )
+    assert res["ok"] is True
+    # Already cached 9001 must be skipped, only 9002 solved & saved
+    assert called == ["9002"]
+    assert client.saved_payload == {"9002": ["B"]}
+    assert res["task"]["saved_count"] == 2
+    assert res["task"]["submission_state"] == "not_submitted"
+
+
+def test_dispatcher_fails_cleanly_without_login_or_llm(tmp_path: Path):
+    from yuketang_bridge.worker_runner import TaskDispatcher
+
+    state = BridgeState(tmp_path / "state")
+    dispatcher = TaskDispatcher(state)
+
+    sub1 = state.submit_task("u-no-cookie", "1", "quiz", "2")
+    dispatcher._run_task(state.next_queued_task())
+    assert state.get_task("u-no-cookie", sub1["task"]["task_id"])["task"]["last_error"] == "rain_login_required"
+
+    state.set_cookie("u-no-llm", {"cookie": "sessionid=abc;", "username": "u", "domain": "www.yuketang.cn"})
+    sub2 = state.submit_task("u-no-llm", "1", "quiz", "3")
+    dispatcher._run_task(state.next_queued_task())
+    assert state.get_task("u-no-llm", sub2["task"]["task_id"])["task"]["last_error"] == "llm_unconfigured"
+
+
+def test_service_direct_quiz_uses_lease_when_bridge_supports_it(monkeypatch):
+    from henu_plugin.service import HenuPluginService, _CURRENT_IDENTITY
+    from henu_plugin import service as service_mod
+    from henu_plugin.yuketang_quiz import QUIZ_WRITE_AUTH
+    from types import SimpleNamespace
+
+    svc = HenuPluginService.__new__(HenuPluginService)
+    svc._yuketang_read = lambda: yuketang_config.default_config()
+
+    events = []
+    monkeypatch.setattr(bridge_client, "fetch_status", lambda openid, timeout=8: {
+        "ok": True, "capabilities": {"leases": True},
+        "cookie": {"cookie": "sessionid=fake;"},
+    })
+    monkeypatch.setattr(bridge_client, "lease_acquire", lambda *a, **kw: (
+        events.append(("acquire", kw["mode"])) or {"ok": True, "lease": {"lease_id": "lease-1"}}
+    ))
+    monkeypatch.setattr(bridge_client, "lease_release", lambda oid, lid, timeout=5: (
+        events.append(("release", lid)) or {"ok": True, "released": True}
+    ))
+
+    class FakeCatalog:
+        domain = "www.yuketang.cn"
+        def __init__(self, domain, cookie):
+            self._headers = {"Cookie": cookie}
+        def courses(self):
+            return [{"course_name": "测试课", "classroom_label": "01班", "classroom_id": "100"}]
+        def exams(self, classroom, quizzes_only=False):
+            return [{"quiz_id": "55", "title": "测试测验", "assessment_type": "quiz"}]
+
+    class FakeRainQuiz:
+        attempted = False
+        committed = False
+        def __init__(self, *a): pass
+        def start(self, rev):
+            events.append(("start", rev))
+            return {"success": True, "quiz": {"status": 1}}
+
+    monkeypatch.setattr(service_mod, "RainCatalog", FakeCatalog)
+    monkeypatch.setattr(service_mod, "RainQuiz", FakeRainQuiz)
+
+    ident = SimpleNamespace(storage_key="qq-lease", launcher_type="person", qq="qq-lease")
+    prev_ident = getattr(_CURRENT_IDENTITY, "value", None)
+    _CURRENT_IDENTITY.value = ident
+    tok_auth = QUIZ_WRITE_AUTH.set(("qq-lease", "start", "55", "rev-1"))
+    try:
+        out = svc._yuketang_quiz({
+            "operation": "start", "course": "01班", "classroom_id": "100",
+            "quiz_id": "55", "revision": "rev-1",
+        })
+    finally:
+        QUIZ_WRITE_AUTH.reset(tok_auth)
+        _CURRENT_IDENTITY.value = prev_ident
+
+    assert out["success"] is True
+    assert events == [("acquire", "direct"), ("start", "rev-1"), ("release", "lease-1")]

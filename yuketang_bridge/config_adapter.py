@@ -8,11 +8,19 @@ Activates upstream non-locked features:
 - optional send.services (wechat / dingtalk / feishu) and llm.models loaded
   from operator-owned local JSON (never committed or logged).
 
-Repository policy keeps sendSlides (ppt) and sendPaper (paper) strictly False.
+Always emits complete top-level sections required by thuhollow2/yuketang
+(yuketang, send, llm, util). Repository policy keeps sendSlides (ppt) and
+sendPaper (paper) strictly False.
 """
 from __future__ import annotations
 
 from typing import Any
+
+SECRET_KEYS = {"apiKey", "apiToken", "secret", "appSecret", "accessToken", "token"}
+
+
+def upstream_user_name(openid: str) -> str:
+    return f"henu-{openid[-8:]}" if openid else "henu-user"
 
 
 def to_upstream_user(
@@ -35,7 +43,7 @@ def to_upstream_user(
         return val if type(val) is bool else default
 
     return {
-        "name": f"henu-{openid[-8:]}" if openid else "henu-user",
+        "name": upstream_user_name(openid),
         "enabled": bool(plugin_config.get("enabled", False)),
         "domain": str(plugin_config.get("domain") or "www.yuketang.cn"),
         "lesson": {
@@ -81,6 +89,9 @@ def build_upstream_config(
         for svc in services
         if isinstance(svc, dict) and svc.get("enabled") is True and svc.get("name")
     ]
+    llm_cfg = extras.get("llm") if isinstance(extras.get("llm"), dict) else {}
+    models = llm_cfg.get("models") if isinstance(llm_cfg.get("models"), list) else []
+    util_cfg = extras.get("util") if isinstance(extras.get("util"), dict) else {}
     features = extras.get("features") if isinstance(extras.get("features"), dict) else {}
     enable_online_learning = bool(features.get("autoOnlineLearning", True))
     enable_read_announcements = bool(features.get("autoReadAnnouncements", True))
@@ -99,7 +110,7 @@ def build_upstream_config(
         if isinstance(cfg, dict)
     ]
 
-    result: dict[str, Any] = {
+    return {
         "yuketang": {
             "users": users,
             "timeout": timeout,
@@ -109,7 +120,56 @@ def build_upstream_config(
             "threads": int(send_cfg.get("threads") or 5),
             "timeout": int(send_cfg.get("timeout") or 30),
         },
+        "llm": {
+            "models": models,
+            "threads": int(llm_cfg.get("threads") or 5),
+            "timeout": int(llm_cfg.get("timeout") or 180),
+        },
+        "util": {
+            "timezone": str(util_cfg.get("timezone") or "Asia/Shanghai"),
+            "threads": int(util_cfg.get("threads") or 10),
+            "timeout": int(util_cfg.get("timeout") or 30),
+        },
     }
-    if isinstance(extras.get("llm"), dict):
-        result["llm"] = extras["llm"]
-    return result
+
+
+def redact_extras(extras: dict[str, Any]) -> dict[str, Any]:
+    """Return a secret-free summary suitable for /v1/extras/get and status."""
+    extras = extras if isinstance(extras, dict) else {}
+    send_cfg = extras.get("send") if isinstance(extras.get("send"), dict) else {}
+    llm_cfg = extras.get("llm") if isinstance(extras.get("llm"), dict) else {}
+    features = extras.get("features") if isinstance(extras.get("features"), dict) else {}
+
+    def _clean(items: Any) -> list[dict[str, Any]]:
+        cleaned: list[dict[str, Any]] = []
+        if not isinstance(items, list):
+            return cleaned
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            row = {}
+            for key, value in entry.items():
+                if key in SECRET_KEYS:
+                    row[key + "_set"] = bool(value)
+                else:
+                    row[key] = value
+            cleaned.append(row)
+        return cleaned
+
+    return {
+        "features": {
+            "autoOnlineLearning": bool(features.get("autoOnlineLearning", True)),
+            "autoReadAnnouncements": bool(features.get("autoReadAnnouncements", True)),
+            "notifySlideChanges": bool(features.get("notifySlideChanges", True)),
+        },
+        "send": {
+            "services": _clean(send_cfg.get("services")),
+            "threads": int(send_cfg.get("threads") or 5),
+            "timeout": int(send_cfg.get("timeout") or 30),
+        },
+        "llm": {
+            "models": _clean(llm_cfg.get("models")),
+            "threads": int(llm_cfg.get("threads") or 5),
+            "timeout": int(llm_cfg.get("timeout") or 180),
+        },
+    }

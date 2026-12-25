@@ -232,3 +232,46 @@ def task_submit(
 def task_status(openid: str, task_id: str, timeout: float = 5.0) -> dict[str, Any]:
     """查询接管任务进度、官方草稿保存数与回执。"""
     return call("/v1/task/status", {"openid": openid, "task_id": task_id}, timeout=timeout)
+
+
+def task_list(openid: str, timeout: float = 5.0) -> dict[str, Any]:
+    """列出当前身份的接管任务记录。"""
+    return call("/v1/task/list", {"openid": openid}, timeout=timeout)
+
+
+def task_cancel(openid: str, task_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    """取消排队中的接管任务并释放租约。"""
+    return call("/v1/task/cancel", {"openid": openid, "task_id": task_id}, timeout=timeout)
+
+
+def session_set(
+    openid: str,
+    domain: str,
+    cookie: str,
+    *,
+    expires_ms: int = 0,
+    expires_at: str = "",
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """经官方接口核验后写入雨课堂登录会话（Cookie）。"""
+    return call(
+        "/v1/session/set",
+        {
+            "openid": openid,
+            "domain": domain,
+            "cookie": cookie,
+            "expires_ms": expires_ms,
+            "expires_at": expires_at,
+        },
+        timeout=timeout,
+    )
+
+
+def extras_get(timeout: float = 5.0) -> dict[str, Any]:
+    """读取自建桥端功能开关、推送服务与模型配置的脱敏摘要。"""
+    return call("/v1/extras/get", {}, timeout=timeout)
+
+
+def extras_set(extras: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+    """更新自建桥端功能开关、推送服务与模型配置并触发同步。"""
+    return call("/v1/extras/set", {"extras": extras}, timeout=timeout)

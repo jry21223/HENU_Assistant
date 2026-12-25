@@ -11,6 +11,7 @@ HOST="${BRIDGE_HOST:-127.0.0.1}"
 PORT="${BRIDGE_PORT:-8788}"
 STATE_DIR="${BRIDGE_STATE_DIR:-$REPO_ROOT/data/yuketang-bridge}"
 DAEMON_DIR="${YUKETANG_DAEMON_DIR:-}"
+DAEMON_PYTHON="${YUKETANG_DAEMON_PYTHON:-}"
 
 if [[ -z "${HENU_BRIDGE_SECRET:-}" ]]; then
   echo "Error: HENU_BRIDGE_SECRET is not set." >&2
@@ -21,6 +22,9 @@ fi
 ARGS=(--host "$HOST" --port "$PORT" --state-dir "$STATE_DIR")
 if [[ -n "$DAEMON_DIR" ]]; then
   ARGS+=(--daemon-dir "$DAEMON_DIR")
+fi
+if [[ -n "$DAEMON_PYTHON" ]]; then
+  ARGS+=(--daemon-python "$DAEMON_PYTHON")
 fi
 
 cd "$REPO_ROOT"
