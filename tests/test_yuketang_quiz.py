@@ -63,7 +63,7 @@ class QuizServer:
             data = {"activities": [{"type": 4, "courseware_id": 9001, "status": self.status,
                                      "title": self.title, "deadline": 4102444800}, *self.other_activities]}
         elif path.endswith("/quiz/quiz_info"):
-            data = {"id": 9001, "title": self.title, "problem_count": 3, "limit": 0,
+            data = {"id": 9001, "title": self.title, "problem_count": len(self.slides), "limit": 0,
                     "deadline": 4102444800, "total_score": 20, "university_id": 7}
         elif path.endswith("/quiz/user_quiz_status"):
             data = {"status": self.status}

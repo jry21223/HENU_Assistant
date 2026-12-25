@@ -1345,22 +1345,46 @@ class HenuPluginService:
                 if QUIZ_WRITE_AUTH.get() != (identity.storage_key, operation, params["quiz_id"], revision):
                     raise QuizError("confirmation_required", "测验写入需要本人下一条私聊确认。")
                 live = bridge_client.fetch_status(identity.storage_key, timeout=8)
-                daemon = live.get("daemon")
-                registrations = daemon.get("openids") if isinstance(daemon, dict) else None
-                age = daemon.get("age_s") if isinstance(daemon, dict) else None
-                local_config = self._yuketang_read()
-                config_hash = bridge_client.canonical_hash(yuketang_config.sanitize_config(local_config))
-                if (live.get("ok") is not True or live.get("daemon_wired") is not True
-                        or not isinstance(registrations, list) or any(not isinstance(item, str) for item in registrations)
-                        or identity.storage_key in registrations or type(age) not in {int, float} or not 0 <= age <= 75
-                        or local_config["enabled"] is not False or live.get("config_present") is not True
-                        or live.get("config_hash") != config_hash):
-                    raise QuizError("quiz_executor_conflict", "请先关闭当前身份的雨课堂监听并核对停止，再直接操作测验。")
-                if operation == "start":
-                    return client.start(revision)
-                if operation == "save":
-                    return client.save(revision, _text(params.get("answers_json")))
-                return client.submit(revision)
+                caps = live.get("capabilities") if isinstance(live.get("capabilities"), dict) else {}
+                direct_lease_id = ""
+                if live.get("ok") is True and caps.get("leases") is True:
+                    lease = bridge_client.lease_acquire(
+                        identity.storage_key,
+                        classroom["classroom_id"],
+                        "quiz",
+                        _text(params.get("quiz_id")),
+                        owner="plugin-direct-cli",
+                        mode="direct",
+                        ttl_s=180.0,
+                        timeout=8,
+                    )
+                    if not lease.get("ok"):
+                        raise QuizError("quiz_executor_conflict", "当前测验正在被后台接管或存在其他写入租约，请稍后再试。")
+                    direct_lease_id = _text((lease.get("lease") or {}).get("lease_id"))
+                else:
+                    daemon = live.get("daemon")
+                    registrations = daemon.get("openids") if isinstance(daemon, dict) else None
+                    age = daemon.get("age_s") if isinstance(daemon, dict) else None
+                    local_config = self._yuketang_read()
+                    config_hash = bridge_client.canonical_hash(yuketang_config.sanitize_config(local_config))
+                    if (live.get("ok") is not True or live.get("daemon_wired") is not True
+                            or not isinstance(registrations, list) or any(not isinstance(item, str) for item in registrations)
+                            or identity.storage_key in registrations or type(age) not in {int, float} or not 0 <= age <= 75
+                            or local_config["enabled"] is not False or live.get("config_present") is not True
+                            or live.get("config_hash") != config_hash):
+                        raise QuizError("quiz_executor_conflict", "请先关闭当前身份的雨课堂监听并核对停止，再直接操作测验。")
+                try:
+                    if operation == "start":
+                        return client.start(revision)
+                    if operation == "save":
+                        return client.save(revision, _text(params.get("answers_json")))
+                    return client.submit(revision)
+                finally:
+                    if direct_lease_id:
+                        try:
+                            bridge_client.lease_release(identity.storage_key, direct_lease_id, timeout=5)
+                        except Exception:
+                            pass
             if params["operation"] == "question":
                 return client.question(int(params["index"]))
             if operation == "result":

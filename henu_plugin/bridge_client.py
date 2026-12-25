@@ -169,3 +169,109 @@ def login_result(session_id: str, timeout: float = 3.0) -> dict[str, Any]:
 def logout(openid: str, timeout: float = 5.0) -> dict[str, Any]:
     """清除守护进程侧该 openid 的登录态（cookie）。"""
     return call("/v1/logout", {"openid": openid}, timeout=timeout)
+
+
+def lease_acquire(
+    openid: str,
+    classroom_id: str,
+    assessment_type: str,
+    assessment_id: str,
+    *,
+    owner: str,
+    mode: str = "takeover",
+    ttl_s: float = 180.0,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """申请某个测验/考试的互斥执行租约，防止 A/B 双端并发写入。"""
+    return call(
+        "/v1/lease/acquire",
+        {
+            "openid": openid,
+            "classroom_id": classroom_id,
+            "assessment_type": assessment_type,
+            "assessment_id": assessment_id,
+            "owner": owner,
+            "mode": mode,
+            "ttl_s": ttl_s,
+        },
+        timeout=timeout,
+    )
+
+
+def lease_release(openid: str, lease_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    """释放本方持有的执行租约。"""
+    return call("/v1/lease/release", {"openid": openid, "lease_id": lease_id}, timeout=timeout)
+
+
+def task_submit(
+    openid: str,
+    classroom_id: str,
+    assessment_type: str,
+    assessment_id: str,
+    *,
+    owner: str = "bridge-takeover",
+    question_count: int | None = None,
+    ttl_s: float = 180.0,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """幂等创建自动接管任务（默认仅保存草稿，不自动交卷）。"""
+    payload: dict[str, Any] = {
+        "openid": openid,
+        "classroom_id": classroom_id,
+        "assessment_type": assessment_type,
+        "assessment_id": assessment_id,
+        "owner": owner,
+        "auto_submit": False,
+        "ttl_s": ttl_s,
+    }
+    if question_count is not None:
+        payload["question_count"] = question_count
+    return call("/v1/task/submit", payload, timeout=timeout)
+
+
+def task_status(openid: str, task_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    """查询接管任务进度、官方草稿保存数与回执。"""
+    return call("/v1/task/status", {"openid": openid, "task_id": task_id}, timeout=timeout)
+
+
+def task_list(openid: str, timeout: float = 5.0) -> dict[str, Any]:
+    """列出当前身份的接管任务记录。"""
+    return call("/v1/task/list", {"openid": openid}, timeout=timeout)
+
+
+def task_cancel(openid: str, task_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    """取消排队中的接管任务并释放租约。"""
+    return call("/v1/task/cancel", {"openid": openid, "task_id": task_id}, timeout=timeout)
+
+
+def session_set(
+    openid: str,
+    domain: str,
+    cookie: str,
+    *,
+    expires_ms: int = 0,
+    expires_at: str = "",
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """经官方接口核验后写入雨课堂登录会话（Cookie）。"""
+    return call(
+        "/v1/session/set",
+        {
+            "openid": openid,
+            "domain": domain,
+            "cookie": cookie,
+            "expires_ms": expires_ms,
+            "expires_at": expires_at,
+        },
+        timeout=timeout,
+    )
+
+
+def extras_get(timeout: float = 5.0) -> dict[str, Any]:
+    """读取自建桥端功能开关、推送服务与模型配置的脱敏摘要。"""
+    return call("/v1/extras/get", {}, timeout=timeout)
+
+
+def extras_set(extras: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+    """更新自建桥端功能开关、推送服务与模型配置并触发同步。"""
+    return call("/v1/extras/set", {"extras": extras}, timeout=timeout)

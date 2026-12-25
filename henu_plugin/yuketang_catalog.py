@@ -298,6 +298,7 @@ class RainCatalog:
                 activity['availability'] = {0: 'not_started', 1: 'in_progress'}.get(snapshot.quiz['status'], 'unknown')
             activity['display_status'] = activity['status_label']
             if snapshot.quiz['status'] == 1:
+                activity['paper_revision'] = snapshot.quiz['paper_revision']
                 backend['saved'] = 'verified' if snapshot.quiz['saved_count'] == snapshot.quiz['question_count'] else 'partial'
         elif activity['status_label'] == '已交卷':
             backend['submission'] = 'submitted'

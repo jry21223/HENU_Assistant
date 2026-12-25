@@ -436,3 +436,82 @@ def test_home_summarizes_verbose_status_without_internal_configuration(workflow)
         assert button(home, '开始考试').startswith('HENU_BUTTON ')
         assert not server.posts
     asyncio.run(run())
+
+
+def test_numbered_paste_twenty_questions_needs_separate_confirmation(workflow):
+    async def run():
+        server, plugin, tool, session = workflow
+        server.slides = []
+        counts = iter([1, 2, 3, 1, 2, 3, 3, 3, 4, 12, 6, 2, 3, 5])
+        expected, lines = {}, []
+        for number in range(1, 21):
+            identifier = 9031 - 11 * number
+            problem = {'ProblemID': identifier}
+            if number in (8, 9, 15, 16, 17, 18):
+                single = number in (8, 15, 16)
+                problem.update(Type='MultipleChoice' if single else 'MultipleChoiceMA',
+                               Bullets=[{'Label': label} for label in 'ABCD'])
+                value = 'ｂ' if single else 'C、A' if number == 9 else 'ac'
+                expected[str(identifier)] = ['B'] if single else ['A', 'C']
+            else:
+                slots = list(range(11, 11 + next(counts)))
+                problem.update(Type='FillBlank', Blanks=[{'Num': n} for n in slots])
+                blanks = {str(n): f"词'{number} {n}！" for n in slots}
+                value = '、'.join(blanks.values())
+                expected[str(identifier)] = blanks
+            server.slides.append({'Problem': problem})
+            lines.append(f'{number}：{value}')
+        await invoke(plugin, '测评列表')
+        await invoke(plugin, '选择第1项', 2)
+        handled, preview = await invoke(plugin, '\r\n'.join(reversed(lines)), 3)
+        assert handled and not server.posts
+        assert '不交卷' in str(preview.reply.call_args_list), preview.reply.call_args_list
+        action = button(preview, '确认保存')
+        handled, receipt = await invoke(plugin, action, 4)
+        assert handled and "20/20" in str(receipt.reply.call_args_list), receipt.reply.call_args_list
+        assert server.cache == expected and server.status == 1
+        await invoke(plugin, action, 5)
+        await invoke(plugin, '\n'.join(lines), 6)
+        assert [path for path, _ in server.posts] == ['/v2/api/web/quiz/cache_each_result']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('paste, reason', [
+    ('1：A\n1：B', '重复'), ('2：AB\n3：甲、乙', '18'), ('1：AB', '选项'),
+    ('2：A、A', '选项'), ('2：A、X', '选项'), ('4：a', '超出'), ('1：A\n漏题号', '格式'),
+])
+def test_invalid_paste_is_atomic(workflow, paste, reason):
+    async def run():
+        server, plugin, _, _ = workflow
+        await invoke(plugin, '测评列表')
+        await invoke(plugin, '选择第1项', 2)
+        handled, reply = await invoke(plugin, paste, 3)
+        assert handled and reason in str(reply.reply.call_args_list), reply.reply.call_args_list
+        assert not server.posts and 'user:quiz-user:pending_operation' not in plugin.data
+    asyncio.run(run())
+
+
+def test_paste_requires_current_private_selection_and_unchanged_paper(workflow):
+    async def run():
+        server, plugin, _, _ = workflow
+        await invoke(plugin, '测评列表')
+        await invoke(plugin, '选择第1项', 2)
+        handled, other = await invoke(plugin, '1：A\n2：AC', 3, user='other')
+        assert handled and '尚未选定' in str(other.reply.call_args_list)
+        server.slides.reverse()
+        handled, changed = await invoke(plugin, '1：A\n2：AC', 4)
+        assert handled and '题面已变化' in str(changed.reply.call_args_list)
+        assert not server.posts and 'user:quiz-user:pending_operation' not in plugin.data
+    asyncio.run(run())
+
+
+def test_invalid_correction_retires_previous_save_button(workflow):
+    async def run():
+        server, plugin, _, _ = workflow
+        await invoke(plugin, '测评列表')
+        await invoke(plugin, '选择第1项', 2)
+        _, preview = await invoke(plugin, '1:A', 3)
+        await invoke(plugin, '1:AB', 4)
+        await invoke(plugin, button(preview, '确认保存'), 5)
+        assert not server.posts
+    asyncio.run(run())
