@@ -31,6 +31,22 @@ def resolve_llm_config(extras: dict[str, Any] | None) -> dict[str, str] | None:
     return None
 
 
+def _composite_white_bg(ctype: str, raw: bytes) -> tuple[str, bytes]:
+    """Composite transparent RGBA/LA/P images onto white RGB PNG so black text stays readable."""
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(BytesIO(raw)) as img:
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+            out = BytesIO()
+            rgb.save(out, format="PNG")
+            return "image/png", out.getvalue()
+        return ctype, raw
+
+
 def _image_part(url: str) -> dict[str, Any]:
     target = urlsplit(url)
     if (
@@ -51,7 +67,10 @@ def _image_part(url: str) -> dict[str, Any]:
             buf.extend(chunk)
             if len(buf) > 2_000_000:
                 raise ValueError("question_image_too_large")
-    return {"type": "image_url", "image_url": {"url": f"data:{ctype};base64,{base64.b64encode(buf).decode()}"}}
+    raw = bytes(buf)
+    if ctype == "image/png" or ctype == "image/webp":
+        ctype, raw = _composite_white_bg(ctype, raw)
+    return {"type": "image_url", "image_url": {"url": f"data:{ctype};base64,{base64.b64encode(raw).decode()}"}}
 
 
 def solve_question(config: dict[str, str], question: dict[str, Any], *, timeout: float = 120.0) -> Any:
@@ -84,8 +103,22 @@ def solve_question(config: dict[str, str], question: dict[str, Any], *, timeout:
 
     text = json.dumps({k: v for k, v in question.items() if k != "image_urls"}, ensure_ascii=False)
     content: list[dict[str, Any]] = [{"type": "text", "text": text}]
-    for url in question.get("image_urls", []):
-        content.append(_image_part(url))
+    urls = list(question.get("image_urls", []))
+    choices = list(question.get("choices", []))
+    if (
+        choices
+        and len(urls) == 1 + len(choices)
+        and not any(c.get("ImageURLs") for c in choices)
+    ):
+        content.append({"type": "text", "text": "Question stem image:"})
+        content.append(_image_part(urls[0]))
+        for choice, url in zip(choices, urls[1:]):
+            content.append({"type": "text", "text": f"Option {choice['Label']} image:"})
+            content.append(_image_part(url))
+    else:
+        for idx, url in enumerate(urls, 1):
+            content.append({"type": "text", "text": f"Image {idx}:"})
+            content.append(_image_part(url))
     for choice in question.get("choices", []):
         images = choice.get("ImageURLs", [])
         if images:

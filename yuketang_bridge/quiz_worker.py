@@ -8,6 +8,7 @@ persists a durable receipt before releasing the lease.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from typing import Any, Callable
 
@@ -23,10 +24,12 @@ class QuizTakeoverWorker:
         *,
         owner: str = "bridge-quiz-worker",
         ttl_s: float = DEFAULT_LEASE_TTL,
+        max_workers: int = 4,
     ) -> None:
         self.state = state
         self.owner = owner
         self.ttl_s = ttl_s
+        self.max_workers = max(1, int(max_workers))
 
     def run_once(
         self,
@@ -142,8 +145,8 @@ class QuizTakeoverWorker:
                 if isinstance(cache, dict):
                     cached_ids = {str(k) for k, v in cache.items() if v}
 
-            # Step 2: Fetch each unanswered question and collect structured answer.
-            answers: dict[str, Any] = {}
+            # Step 2: Fetch each unanswered question and solve concurrently.
+            pending: list[tuple[int, str, dict[str, Any]]] = []
             revision = str(quiz.get("paper_revision") or quiz.get("revision") or "")
             for idx in range(1, question_count + 1):
                 q_resp = quiz_client.question(idx)
@@ -155,10 +158,24 @@ class QuizTakeoverWorker:
                 key = str(question.get("problem_id") or question.get("number") or idx)
                 if key in cached_ids:
                     continue
-                answer = answer_provider(question)
-                if answer is None:
-                    raise RuntimeError(f"answer_{idx}_missing")
-                answers[key] = answer
+                pending.append((idx, key, question))
+
+            answers: dict[str, Any] = {}
+            if pending:
+                if self.max_workers <= 1 or len(pending) == 1:
+                    for idx, key, question in pending:
+                        answer = answer_provider(question)
+                        if answer is None:
+                            raise RuntimeError(f"answer_{idx}_missing")
+                        answers[key] = answer
+                else:
+                    with ThreadPoolExecutor(max_workers=min(self.max_workers, len(pending))) as pool:
+                        futures = [(idx, key, pool.submit(answer_provider, question)) for idx, key, question in pending]
+                        for idx, key, fut in futures:
+                            answer = fut.result()
+                            if answer is None:
+                                raise RuntimeError(f"answer_{idx}_missing")
+                            answers[key] = answer
 
             # Step 3: Save DRAFT answers only (never auto-submit final paper).
             if answers:
