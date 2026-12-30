@@ -12,21 +12,6 @@ from .time_utils import _now_dt
 LIBRARY_LOCATIONS_FILE = Path(__file__).resolve().parent / "config" / "library_locations.json"
 
 
-def library_region_metadata(area: dict[str, Any]) -> dict[str, str]:
-    """Use the school's campus fields; an area name alone cannot prove campus."""
-    known = {'金明校区', '明伦校区', '郑州校区', '龙子湖校区'}
-    premises = str(area.get('premisesName') or '').strip()
-    parts = str(area.get('nameMerge') or '').split('-')
-    merged = parts[0].strip() if len(parts) >= 2 and parts[0].strip() in known else ''
-    campus = premises if premises in known else merged if not premises else ''
-    if premises and merged and premises != merged:
-        campus = ''
-    storey = str(area.get('storeyName') or '').strip()
-    merged_storey = parts[1].strip() if campus and len(parts) >= 3 else ''
-    floor = '' if storey and merged_storey and storey != merged_storey else storey or merged_storey
-    return {'campus': campus or '校区待确认', 'floor': floor}
-
-
 @lru_cache(maxsize=1)
 def load_library_location_map() -> dict[str, str]:
     try:
@@ -41,6 +26,19 @@ def load_library_location_map() -> dict[str, str]:
         for name, area_id in raw_locations.items()
         if str(name).strip() and str(area_id).strip()
     }
+
+
+@lru_cache(maxsize=1)
+def load_library_campus_map() -> dict[str, str]:
+    try:
+        data = json.loads(LIBRARY_LOCATIONS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    campuses = data.get("campus_by_area_id", {}) if isinstance(data, dict) else {}
+    if not isinstance(campuses, dict):
+        return {}
+    return {str(area_id): campus for area_id, campus in campuses.items()
+            if campus in ("金明", "明伦", "郑州")}
 
 
 class LocationMixin:
@@ -231,7 +229,7 @@ class LocationMixin:
     @classmethod
     def static_locations(cls) -> list[dict[str, Any]]:
         return [
-            {"location": name, "area_id": str(area_id), "source": "static_fallback"}
+            cls._location_summary({"name": name, "id": area_id}, source="static_fallback")
             for name, area_id in load_library_location_map().items()
         ]
 
@@ -277,3 +275,19 @@ class LocationMixin:
         if areas_error:
             raise RuntimeError(f"获取实时区域列表失败，且配置映射中没有 '{location}': {areas_error}")
         raise RuntimeError(f"区域 '{location}' 未找到，请先查询 locations 确认实时区域名称")
+
+
+def library_region_metadata(area: dict[str, Any]) -> dict[str, str]:
+    """Use the school's campus fields; an area name alone cannot prove campus."""
+    known = {'金明校区', '明伦校区', '郑州校区', '龙子湖校区'}
+    premises = str(area.get('premisesName') or '').strip()
+    parts = str(area.get('nameMerge') or '').split('-')
+    merged = parts[0].strip() if len(parts) >= 2 and parts[0].strip() in known else ''
+    campus = premises if premises in known else merged if not premises else ''
+    if premises and merged and premises != merged:
+        campus = ''
+    storey = str(area.get('storeyName') or '').strip()
+    merged_storey = parts[1].strip() if campus and len(parts) >= 3 else ''
+    floor = '' if storey and merged_storey and storey != merged_storey else storey or merged_storey
+    return {'campus': campus or '校区待确认', 'floor': floor}
+

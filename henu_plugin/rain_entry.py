@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -15,8 +16,10 @@ from urllib.parse import urlsplit
 
 from henu_plugin.qq_cards import Card, card_chain, scope, result_card
 from henu_plugin.qq_buttons import actions, envelope, confirmation_actions
+from henu_plugin.rain_ui import assessment_state
 
 active_selection = ContextVar('rain_entry_selection', default=None)
+STATUS_FOLLOWUPS = {'啥情况了', '什么情况了', '怎么样了', '进度怎么样', '测验进度'}
 
 
 @dataclass
@@ -32,6 +35,7 @@ class Selection:
     preview_command: str = ''
     generation: int = 0
     page_size: int = 5
+    progress_until: float = 0
 
 
 class RainEntry:
@@ -55,31 +59,60 @@ class RainEntry:
         result = await tool.call({'command': command}, session, ctx.query_id)
         return result
 
-    def valid(self, owner):
+    def valid(self, owner, *, progress=False):
         current = self.selections.get(owner)
-        return current if current and current.expires > time.monotonic() else None
+        if not current:
+            return None
+        deadline = current.progress_until if progress else current.expires
+        return current if deadline > time.monotonic() else None
 
     async def handle(self, ctx, text):
+        from henu_plugin.quiz_answers import numbered_line_count
+        if count := numbered_line_count(text):
+            getter = getattr(ctx, 'get_bot_uuid', None)
+            owner = scope(str(await getter() or ''), ctx.event) if callable(getter) else None
+            state = self.selections.get(owner)
+            if not (state and state.detail) and count < 2:
+                return False
+            if getattr(ctx, 'is_prevent_postorder', False):
+                return True
+            ctx.prevent_default()
+            ctx.prevent_postorder()
+            if not owner or owner[1] != 'person' or not state or not state.detail:
+                await self.tell(ctx, Card('雨课堂', '尚未选定测验', ('请在本人私聊发送“测评列表”，选择正在作答的测验后再发答案。',)))
+                return True
+            return await self.launch(ctx, owner, 'answers', text, expected=(state.version, state.generation))
         text = text.strip().rstrip('。！？!?')
         text = re.sub(r'^(?:请|帮我|我想)\s*(?=(?:开始考试|开始测验|查看雨课堂|看看雨课堂))', '', text)
         if text in {'查看雨课堂', '看看雨课堂'}:
             text = '雨课堂'
-        known = {'雨课堂', '雨课堂首页', '开始考试', '开始测验', '参加考试', '雨课堂考试', '测评列表',
+        known = {'雨课堂', '雨课堂首页', '最近考试', '开始考试', '开始测验', '参加考试', '雨课堂考试', '测评列表',
             '雨课堂状态', '雨课堂配置', '雨课堂帮助', '雨课堂课程', '测评下一页', '测评上一页', '全部测评',
             '开始这份测评', '开始这份考试', '开始这份测验', '继续这份测评', '查看当前测评'}
         choice = re.fullmatch(r'(?:选择|选|查看)(?:测评)?第?\s*([1-9]\d{0,2})\s*(?:项|个|份)?', text)
         search = re.fullmatch(r'(?:选择|查看|查找测评)\s+(.{1,128})', text)
+        submit = re.fullmatch(r'(?:为(.{1,128})生成交卷预览|交卷预览\s+(.{1,128}))', text)
         visible = any(text in {r.get('title'), r.get('course_name'), r.get('classroom_label')}
             for state in self.selections.values() for r in state.rows)
-        if text not in known and not choice and not search and not visible:
+        sender = str(getattr(ctx.event, 'sender_id', '') or '')
+        has_recent_start = any(owner[3] == sender
+            and state.progress_until > time.monotonic() for owner, state in self.selections.items())
+        if text not in known and not choice and not search and not submit and not visible and not has_recent_start:
             return False
         getter = getattr(ctx, 'get_bot_uuid', None)
         owner = scope(str(await getter() or ''), ctx.event) if callable(getter) else None
         current = self.valid(owner)
+        recent = self.valid(owner, progress=True)
         operation, value = '', ''
-        if text in {'雨课堂', '雨课堂首页'}:
+        if submit:
+            operation, value = 'submit_lookup', (submit[1] or submit[2]).strip()
+        elif text in STATUS_FOLLOWUPS and recent:
+            operation, value = 'progress', (recent, recent.generation)
+        elif text in {'雨课堂', '雨课堂首页'}:
             operation = 'home'
-        elif text in {'开始考试', '开始测验', '参加考试', '雨课堂考试', '测评列表'}:
+        elif text == '开始考试' and current and current.detail:
+            operation = 'preview'
+        elif text in {'最近考试', '开始考试', '开始测验', '参加考试', '雨课堂考试', '测评列表'}:
             operation = 'browse'
         elif text in {'雨课堂状态', '雨课堂配置', '雨课堂帮助', '雨课堂课程'}:
             operation, value = 'command', {'雨课堂状态': 'yuketang status',
@@ -102,6 +135,7 @@ class RainEntry:
                 elif candidates:
                     operation, value = 'select', candidates[0] if len(candidates) == 1 else text
         if not operation:
+            self.leave_topic(owner)
             return False
         if getattr(ctx, 'is_prevent_postorder', False):
             return True
@@ -112,7 +146,7 @@ class RainEntry:
             return True
         return await self.launch(ctx, owner, operation, value)
 
-    async def launch(self, ctx, owner, operation, value=''):
+    async def launch(self, ctx, owner, operation, value='', *, expected=None):
         key = (*owner, ctx.query_id)
         if key in self.tasks:
             return True
@@ -124,9 +158,15 @@ class RainEntry:
         if locks is None:
             locks = self.plugin._quiz_operation_locks = {}
         previous = None
+        progress = operation == 'progress'
         async with locks.setdefault(storage_owner, asyncio.Lock()):
-            state = self.valid(owner)
-            if operation in {'home', 'browse', 'search', 'page'}:
+            state = self.valid(owner, progress=progress)
+            if expected is not None and (state is None or (state.version, state.generation) != expected):
+                await self.tell(ctx, Card('雨课堂', '详情已更新', ('请使用当前测评详情的按钮。',)))
+                return True
+            if progress and (state is not value[0] or state.generation != value[1]):
+                return True
+            if operation in {'home', 'browse', 'search', 'page', 'submit_lookup'}:
                 old = state
                 state = Selection(secrets.token_urlsafe(12), time.monotonic() + 300)
                 if operation == 'page' and old:
@@ -138,18 +178,19 @@ class RainEntry:
                 self.selections.move_to_end(owner)
                 while len(self.selections) > 128:
                     self.selections.popitem(last=False)
-            elif state and operation in {'select', 'refresh', 'preview'}:
+            elif state and operation in {'answers', 'select', 'refresh', 'preview', 'progress', 'submit_preview',
+                                         'exam_preview', 'exam_submit_preview'}:
                 previous = deepcopy(state.detail)
-                state.generation += 1
-                state.preview_command = ''
+                if not progress:
+                    state.generation += 1
+                    state.preview_command = ''
                 if operation == 'select':
                     state.detail = None
+                    state.progress_until = 0
             generation = state.generation if state else 0
         if operation != 'command' and state is None:
             await self.tell(ctx, Card('雨课堂', '选择已过期', ('请发送“开始考试”重新读取列表。',)))
             return True
-        # ACK before starting the read; no operation can outlive an undelivered ACK.
-        await self.tell(ctx, Card('雨课堂', '正在核对', ('正在读取当前账号的测评信息，请稍候。',)))
         # Query RPCs and replies require the originating Host query route. The
         # Host removes ordinary natural-language queries when this handler
         # returns, so this work must finish within the listener invocation.
@@ -160,6 +201,11 @@ class RainEntry:
         try:
             await asyncio.wait_for(task, timeout=120)
         except asyncio.TimeoutError:
+            if progress:
+                if self.current(owner, state, generation, progress=True):
+                    await self.tell(ctx, Card('雨课堂 · 测验进度', '查询超时',
+                        ('本次未能读取保存进度。请回复“测验进度”重查。',)))
+                return True
             if self.selections.get(owner) is state:
                 self.selections.pop(owner, None)
             await self.tell(ctx, Card('雨课堂', '查询超时',
@@ -167,21 +213,16 @@ class RainEntry:
         return True
 
     async def run(self, ctx, owner, state, operation, value, generation, previous):
+        progress = operation == 'progress'
         try:
             if operation == 'home':
                 result = await self.call(ctx, 'yuketang status')
                 if self.selections.get(owner) is not state:
                     return
                 status_card = result_card(result, 'yuketang_status')
-                summary = tuple(next((line for line in status_card.lines if line.startswith(label)),
-                    label + '未核验') for label in ('登录状态：', '监听设置：', '监听运行：', '桥端配置：'))
-                await self.tell(ctx, Card('雨课堂', '选择你要办理的事', (
-                    '考试与测验：先选目标、核对限制，再开始。',
-                    '默认仅保存答案；正式交卷需要独立本人授权。',
-                    '配置或监听成功不代表后台已答题，保存和交卷以官方核验为准。',
-                    *summary,
-                ), '发送“开始考试”或点击下方按钮。'), [
-                    ('开始考试', {'kind': 'rain_nav', 'action': 'browse'}),
+                login = tuple(line for line in status_card.lines if line in {'登录状态：已登录', '登录状态：未登录'})
+                await self.tell(ctx, Card('雨课堂', '', login), [
+                    ('最近考试', {'kind': 'rain_nav', 'action': 'browse'}),
                     ('课程班级', {'kind': 'rain_nav', 'action': 'courses'}),
                     ('登录雨课堂', {'kind': 'rain_nav', 'action': 'login'}),
                     ('查看状态', {'kind': 'rain_nav', 'action': 'status'}),
@@ -216,8 +257,28 @@ class RainEntry:
                     specs.append(('下一页测评', {'kind': 'rain_page', 'version': state.version, 'direction': 1}))
                 specs.append(('查看历史', {'kind': 'rain_page', 'version': state.version, 'direction': 0}))
                 await self.tell(ctx, result_card(result, 'yuketang_browse'), specs)
-            elif operation in {'select', 'refresh', 'preview'}:
-                if operation == 'select':
+            elif operation in {'answers', 'select', 'refresh', 'preview', 'progress', 'submit_lookup', 'submit_preview',
+                               'exam_preview', 'exam_submit_preview'}:
+                explicit = None
+                if operation == 'submit_lookup':
+                    explicit = re.fullmatch(r'([1-9][0-9]{0,17})/([1-9][0-9]{0,17})', value)
+                    if explicit:
+                        selected = {'detail_command': f'yuketang activity show --classroom-id {explicit[1]} --type quiz --id {explicit[2]}'}
+                    else:
+                        listing = await self.call(ctx, 'yuketang browse --view all --query ' + shlex.quote(value))
+                        if not self.current(owner, state, generation):
+                            return
+                        if not listing.get('success'):
+                            await self.tell(ctx, result_card(listing, 'yuketang_browse'))
+                            return
+                        matches = [row for row in listing['activities'] if row.get('title') == value]
+                        if listing.get('has_more') or len(matches) != 1 or listing.get('coverage', {}).get('complete') is not True:
+                            await self.tell(ctx, Card('雨课堂 · 交卷预览', '目标尚未确定',
+                                ('请从“测评列表”选择准确班级和测验，再点“交卷预览”。',)))
+                            return
+                        state.account = listing['account_revision']
+                        selected = matches[0]
+                elif operation == 'select':
                     if not isinstance(value, int):
                         await self.tell(ctx, Card('选择测评', '有多个候选',
                             ('同一课程或标题对应多个目标，请按本页序号选择准确班级。',)))
@@ -233,17 +294,58 @@ class RainEntry:
                         await self.tell(ctx, Card('选择测评', '尚未选定目标', ('请先按列表序号或标题选择一份测评。',)))
                         return
                 detail = await self.call(ctx, selected['detail_command'])
-                if not self.current(owner, state, generation):
+                if not self.current(owner, state, generation, progress=progress):
                     return
                 if not detail.get('success'):
                     await self.tell(ctx, result_card(detail, 'yuketang_activity_show'))
                     return
-                if detail.get('account_revision') != state.account:
+                if explicit:
+                    state.account = detail['account_revision']
+                elif detail.get('account_revision') != state.account:
                     self.selections.pop(owner, None)
                     await self.tell(ctx, Card('选择测评', '登录账号已变化', ('旧列表已失效，请发送“开始考试”重新查询。',)))
                     return
+                if progress:
+                    await self.tell(ctx, result_card(detail, 'yuketang_activity_show'))
+                    return
                 row = detail['activity']
                 state.detail = detail
+                if operation == 'answers':
+                    old = previous['activity']
+                    if (self.target(old) != self.target(row) or row.get('assessment_type') != 'quiz'
+                            or not row.get('can_continue') or not row.get('paper_revision')
+                            or old.get('metadata_revision') != row.get('metadata_revision')
+                            or old.get('paper_revision', row['paper_revision']) != row['paper_revision']):
+                        state.detail = None
+                        await self.tell(ctx, Card('雨课堂', '请重新核对测验', ('题面已变化或测验不在作答中，未保存。请重新选择测验。',)))
+                        return
+                    command = shlex.join(['yuketang', 'quiz', 'save', '--course', row['classroom_label'],
+                        '--classroom-id', row['classroom_id'], '--quiz-id', row['assessment_id'],
+                        '--revision', row['paper_revision'], '--answers-json',
+                        json.dumps({'numbered_lines': value}, ensure_ascii=False)])
+                    await self.show_write_preview(ctx, owner, state, generation, row, command)
+                    return
+                if operation == 'exam_submit_preview':
+                    coordinator = getattr(self.plugin, 'exam_coordinator', None)
+                    if coordinator and coordinator.allows(owner, row):
+                        await coordinator.refresh_submit(ctx, owner)
+                        return
+                if operation in {'preview', 'exam_preview'} and row.get('assessment_type') == 'exam':
+                    coordinator = getattr(self.plugin, 'exam_coordinator', None)
+                    if coordinator and coordinator.allows(owner, row) and row.get('can_start'):
+                        await coordinator.prepare(ctx, owner, row, detail['account_revision'])
+                        return
+                if operation in {'submit_lookup', 'submit_preview'}:
+                    if self.ready_to_submit(row):
+                        command = shlex.join(['yuketang', 'quiz', 'submit', '--course', row['classroom_label'],
+                                              '--classroom-id', row['classroom_id'], '--quiz-id', row['assessment_id'],
+                                              '--revision', row['submission_revision']])
+                        await self.show_write_preview(ctx, owner, state, generation, row, command, submit=True)
+                        return
+                    if row.get('assessment_type') == 'quiz' and row.get('status') == 1 and row.get('can_continue'):
+                        await self.tell(ctx, Card('雨课堂 · 交卷预览', '草稿尚未全部保存',
+                            (f'官方草稿 {row["saved_count"]}/{row["question_count"]} 题，保存齐全后可生成交卷预览。',)))
+                        return
                 if operation == 'preview' and previous:
                     fields = ('classroom_id', 'assessment_type', 'assessment_id', 'title',
                               'deadline_china', 'question_count', 'limit_seconds', 'status')
@@ -253,19 +355,8 @@ class RainEntry:
                         await self.detail_card(ctx, state)
                         return
                     command = detail.get('start_command')
-                    if command and row.get('assessment_type') == 'quiz' and row.get('can_start'):
-                        token = active_selection.set({'owner': list(owner), 'version': state.version,
-                            'generation': generation, 'target': self.target(row)})
-                        try:
-                            result = await self.call(ctx, command)
-                        finally:
-                            active_selection.reset(token)
-                        if not self.current(owner, state, generation):
-                            return
-                        result['activity'] = row
-                        await self.confirmation_card(ctx, result)
-                        if result.get('confirmation_required') and self.current(owner, state, generation):
-                            state.preview_command = result.get('canonical_command', '')
+                    if command and row.get('assessment_type') == 'quiz' and row.get('can_start') and assessment_state(row) == '未开始':
+                        await self.show_write_preview(ctx, owner, state, generation, row, command)
                         return
                 await self.detail_card(ctx, state)
             elif operation == 'command':
@@ -275,30 +366,80 @@ class RainEntry:
             raise
         except Exception as exc:
             print('[henu.rain_entry] ' + type(exc).__name__, flush=True)
+            if progress and not self.current(owner, state, generation, progress=True):
+                return
             await self.tell(ctx, Card('雨课堂', '本次未完成',
                 ('查询或确认结果未能核实，请重新查询；没有自动重试任何答题或交卷操作。',)))
 
-    def current(self, owner, state, generation):
-        return (self.valid(owner) is state and state.generation == generation)
+    def current(self, owner, state, generation, *, progress=False):
+        return (self.valid(owner, progress=progress) is state and state.generation == generation)
+
+    def leave_topic(self, owner):
+        state = self.selections.get(owner)
+        if state is not None:
+            state.progress_until = 0
+
+    def remember_started_quiz(self, owner):
+        state = self.selections.get(owner)
+        if state is not None:
+            state.progress_until = time.monotonic() + 300
 
     @staticmethod
     def target(row):
         return [str(row.get(key, '')) for key in ('classroom_id', 'assessment_type', 'assessment_id')]
 
+    @staticmethod
+    def ready_to_submit(row):
+        count = row.get('question_count')
+        return (row.get('assessment_type') == 'quiz' and row.get('status') == 1
+                and row.get('can_continue') and type(count) is int and count > 0 and row.get('saved_count') == count
+                and row.get('submission_revision'))
+
+    async def show_write_preview(self, ctx, owner, state, generation, row, command, *, submit=False):
+        token = active_selection.set({'owner': list(owner), 'version': state.version,
+            'generation': generation, 'target': self.target(row)})
+        try:
+            result = await self.call(ctx, command)
+        finally:
+            active_selection.reset(token)
+        if not self.current(owner, state, generation):
+            return
+        if not submit:
+            result['activity'] = row
+        await self.confirmation_card(ctx, result, submit=submit)
+        if result.get('confirmation_required') and self.current(owner, state, generation):
+            state.preview_command = result.get('canonical_command', '')
+
     async def detail_card(self, ctx, state):
         result = state.detail
         row = result['activity']
         specs = []
-        if row.get('can_start') and row.get('assessment_type') == 'quiz':
-            specs.append(('查看开始预览', {'kind': 'rain_preview', 'version': state.version, 'generation': state.generation}))
-        specs.append(('刷新状态', {'kind': 'rain_refresh', 'version': state.version, 'generation': state.generation}))
+        status = assessment_state(row)
+        exam = getattr(self.plugin, 'exam_coordinator', None)
+        exam_start = False
+        if exam and row.get('assessment_type') == 'exam':
+            owner = scope(str(await ctx.get_bot_uuid() or ''), ctx.event)
+            if exam.allows(owner, row):
+                exam_start = bool(row.get('can_start') and status == '未开始')
+                if exam_start:
+                    specs.append(('开始考试', {'kind': 'rain_exam_preview', 'version': state.version,
+                                             'generation': state.generation}))
+                elif row.get('can_continue') and (await exam.load(owner)).get('phase') == 'ready':
+                    specs.append(('交卷预览', {'kind': 'rain_exam_submit_preview', 'version': state.version,
+                                             'generation': state.generation}))
+        if row.get('can_start') and row.get('assessment_type') == 'quiz' and status == '未开始':
+            specs.append(('开始考试', {'kind': 'rain_preview', 'version': state.version, 'generation': state.generation}))
+        ready = self.ready_to_submit(row)
+        if ready:
+            specs.append(('交卷预览', {'kind': 'rain_submit_preview', 'version': state.version, 'generation': state.generation}))
+        if status == '未完成' and row.get('can_continue') and not ready:
+            specs.append(('刷新进度', {'kind': 'rain_refresh', 'version': state.version, 'generation': state.generation}))
         card = result_card(result, 'yuketang_activity_show')
         url = result.get('official_url') or row.get('official_url')
-        if self.valid_url(url, row):
+        if (not exam_start and row.get('assessment_type') == 'exam' and row.get('can_start') and status == '未开始'
+                and self.valid_url(url, row)):
             # Validated constants and numeric IDs only; external titles cannot form a URL.
-            card = Card(card.title, card.status, (*card.lines, '', f'[进入雨课堂官方页面]({url})'),
-                'quiz可发送“开始这份测评”查看预览；exam请本人从官方页面开始。'
-                if row.get('status') in (0, 1) else '此活动只读，不会重新开始或重复交卷。')
+            card = Card(card.title, card.status, (*card.lines, f'[去雨课堂开始]({url})'))
         await self.tell(ctx, card, specs)
 
     @staticmethod
@@ -310,10 +451,15 @@ class RainEntry:
             and parsed.path == f'/v2/web/{"studentQuiz_web" if row.get("assessment_type") == "quiz" else "exam"}/{row.get("classroom_id")}/{row.get("assessment_id")}'
             and not parsed.query and not parsed.fragment)
 
-    async def confirmation_card(self, ctx, result):
+    async def confirmation_card(self, ctx, result, *, submit=False):
         # The existing CLI creates/validates the durable pending token. This entry never confirms it.
+        if submit or result.get('operation') == 'start':
+            from henu_plugin.rain_ui import result_card as rain_result_card
+            card = rain_result_card(result, 'yuketang_quiz_submit' if submit else 'yuketang_quiz_start')
+        else:
+            card = result_card(result)
         if not result.get('confirmation_required'):
-            await self.tell(ctx, result_card(result))
+            await self.tell(ctx, card)
             return
         command = result.get('canonical_command')
         if not command:
@@ -324,7 +470,7 @@ class RainEntry:
             session, ctx.query_id, expected_command=command)
         if not wire:
             raise ValueError('confirmation not available')
-        for page in result_card(result).pages():
+        for page in card.pages():
             await ctx.reply(card_chain(envelope(page, wire)))
 
 
@@ -364,8 +510,10 @@ async def dispatch_rain(plugin, ctx, payload, *, receipt=None):
     elif kind == 'rain_page':
         value = '全部测评' if payload.get('direction') == 0 else '测评下一页' if payload.get('direction') == 1 else '测评上一页'
         await coordinator.launch(ctx, owner, 'page', value)
-    elif kind in {'rain_preview', 'rain_refresh'}:
+    elif kind in {'rain_preview', 'rain_refresh', 'rain_submit_preview', 'rain_exam_preview', 'rain_exam_submit_preview'}:
         if payload.get('generation') != state.generation:
             await coordinator.tell(ctx, Card('雨课堂', '详情已更新', ('请使用当前测评详情的按钮。',)))
             return
-        await coordinator.launch(ctx, owner, 'preview' if kind == 'rain_preview' else 'refresh')
+        operations = {'rain_preview': 'preview', 'rain_refresh': 'refresh', 'rain_submit_preview': 'submit_preview',
+                      'rain_exam_preview': 'exam_preview', 'rain_exam_submit_preview': 'exam_submit_preview'}
+        await coordinator.launch(ctx, owner, operations[kind], expected=(state.version, state.generation))

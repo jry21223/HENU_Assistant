@@ -6,14 +6,14 @@ import json
 import math
 import random
 import re
-import sys
 from pathlib import Path
-from typing import Any
-from urllib.parse import urljoin
+from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit
 
 import requests
-from lxml import html
 from lxml.etree import ParserError
+import campus_core.atomic_io as atomic_io
+from campus_core.cas_page import classify_cas_login_page, extract_cas_login_fields
 
 from henu_mcp.core.cas_session import (
     CAS_COOKIE_NAMES,
@@ -23,11 +23,10 @@ from henu_mcp.core.cas_session import (
 from henu_mcp.core.kingo_auth import AuthResult, KINGO_WARNING, login_via_kingo
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
-from henu_mcp.core.schedule_cleaner import clean_schedule_grid_file
+from henu_mcp.core.schedule_cleaner import clean_schedule_grid_file, parse_schedule_grid_html
 from henu_mcp.core.secure_storage import (
     load_encrypted_profile,
     save_encrypted_profile,
-    decrypt_value,
 )
 
 # Windows 时区支持
@@ -50,6 +49,7 @@ COOKIE_FILE = BASE_DIR / "henu_cookies.json"
 PROFILE_FILE = BASE_DIR / "henu_profile.json"
 DEFAULT_HOME_URL = "https://xk.henu.edu.cn/frame/homes.action?v=07364432695342088912561"
 IDS_SAFE_FALLBACK_ERROR_CODES = frozenset({"ids_unavailable"})
+IDS_FAIL_CLOSED_GUIDANCE = "请先在浏览器完成验证或稍后重试，勿连续尝试"
 OUTPUT_DIR = BASE_DIR / "output"
 
 
@@ -66,30 +66,7 @@ def load_json(path: Path) -> dict[str, Any]:
 
 
 def save_json(path: Path, data: dict[str, Any]) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _visible_ids_text(markup: str) -> str:
-    """Read error text without scripts, comments, or explicitly hidden widgets."""
-    try:
-        document = html.fromstring(markup)
-    except (ParserError, ValueError):
-        return ""
-    for element in list(document.iter()):
-        if not isinstance(element.tag, str):
-            element.clear(keep_tail=True)
-            continue
-        style = re.sub(r"\s+", "", element.get("style", "").lower())
-        hidden = (
-            element.tag.lower() in {"script", "style", "template", "noscript"}
-            or "hidden" in element.attrib
-            or element.get("aria-hidden", "").lower() == "true"
-            or "display:none" in style
-            or "visibility:hidden" in style
-        )
-        if hidden:
-            element.clear(keep_tail=True)
-    return " ".join(document.itertext())
+    atomic_io.atomic_write_json(path, data)
 
 
 class HenuXkClient:
@@ -124,13 +101,12 @@ class HenuXkClient:
 
         if saved_cookies:
             self._saved_auth_mode = str(saved_cookies.get("_auth_mode") or "")
-            service_cookies = {
-                name: value
-                for name, value in saved_cookies.items()
-                if name not in CAS_COOKIE_NAMES and not str(name).startswith("_")
-            }
-            if service_cookies:
-                self.session.cookies.update(service_cookies)
+            for name in self.XK_COOKIE_NAMES:
+                if saved_cookies.get(name):
+                    self.session.cookies.set(
+                        name, saved_cookies[name], domain=urlsplit(self.base_url).hostname,
+                        path="/",
+                    )
             apply_cas_cookies(self.session, saved_cookies)
 
     def get_cookies(self) -> dict[str, Any]:
@@ -170,7 +146,9 @@ class HenuXkClient:
             "凭证已失效",
             "请重新登录",
         ]
-        return any(marker in compact for marker in markers)
+        return any(marker in compact for marker in markers) or bool(
+            re.search(r"<input\b[^>]*\btype\s*=\s*['\"]?password\b", text, re.I)
+        )
 
     @staticmethod
     def _is_invalid_request_page(final_url: str, text: str, title: str) -> bool:
@@ -219,7 +197,12 @@ class HenuXkClient:
             "final_url": resp.url,
             "status_code": resp.status_code,
             "title": title,
-            "invalid_auth": self._is_auth_invalid_page(text),
+            "invalid_auth": (
+                self._is_auth_invalid_page(text)
+                or urlsplit(resp.url).hostname != urlsplit(self.base_url).hostname
+                or resp.status_code in {401, 403}
+                or 300 <= resp.status_code < 400
+            ),
             "invalid_request": self._is_invalid_request_page(resp.url, text, title),
             "text": text,
         }
@@ -243,10 +226,17 @@ class HenuXkClient:
         school_code = self._extract_var(text, "_schoolCode") or self._extract_var(text, "G_SCHOOL_CODE")
 
         is_guest = login_id.lower() in {"", "guest", "kingo.guest"}
-        authenticated = bool(login_id) and not is_guest and not result["invalid_auth"]
+        identity_matches = bool(self.username) and login_id == self.username
+        authenticated = (
+            bool(login_id) and not is_guest and identity_matches
+            and not result["invalid_auth"] and not result["invalid_request"]
+            and 200 <= int(result["status_code"]) < 300
+        )
 
         return {
             "authenticated": authenticated,
+            "identity_matches": identity_matches,
+            "error_code": "" if authenticated else ("account_mismatch" if not is_guest and not identity_matches else "session_expired"),
             "login_id": login_id,
             "user_code": user_code,
             "user_type": user_type,
@@ -266,25 +256,90 @@ class HenuXkClient:
 
     @staticmethod
     def _ids_error(text: str, status_code: int = 0) -> tuple[str, str]:
-        plain = _visible_ids_text(str(text or ""))
+        raw = str(text or "")
+        visible = re.sub(
+            r"(?is)<(?:script|style|noscript|template)\b[^>]*>.*?</(?:script|style|noscript|template)>",
+            " ",
+            raw,
+        )
+        visible = re.sub(r"(?is)<!--.*?-->", " ", visible)
+        visible_plain = re.sub(r"(?is)<[^>]+>", " ", visible)
+        visible_plain = re.sub(r"\s+", " ", visible_plain).strip()
+        plain = re.sub(r"(?is)<[^>]+>", " ", raw)
         plain = re.sub(r"\s+", " ", plain).strip()
         compact = plain.lower()
-        if any(marker in compact for marker in ("验证码", "captcha", "校验码")):
-            return "captcha_required", "IDS 统一认证需要验证码或额外校验"
-        if any(marker in compact for marker in (
-            "二次验证", "额外校验", "安全验证", "身份核验", "请先完成验证", "扫码验证",
-        )):
-            return "additional_verification_required", "IDS 统一认证需要额外验证"
-        if any(marker in compact for marker in (
-            "账号已被锁定", "账户已被锁定", "账号锁定", "账户锁定", "账号冻结",
-        )):
+        if any(
+            marker in compact
+            for marker in (
+                "账号已被锁定",
+                "账户已被锁定",
+                "账号锁定",
+                "账户锁定",
+                "账号冻结",
+                "密码错误次数",
+            )
+        ):
             return "account_locked", "IDS 统一认证账号已锁定"
-        if status_code == 429 or any(marker in compact for marker in (
-            "尝试次数过多", "登录次数过多", "操作过于频繁", "请求过于频繁",
-        )):
+        if status_code == 429 or any(
+            marker in compact
+            for marker in (
+                "尝试次数过多",
+                "登录次数过多",
+                "操作过于频繁",
+                "请求过于频繁",
+            )
+        ):
             return "rate_limited", "IDS 统一认证尝试次数过多"
         if any(marker in compact for marker in ("账号或密码", "用户名或密码", "密码错误", "密码不正确")):
             return "invalid_credentials", "IDS 统一认证拒绝了账号或密码"
+        if any(
+            marker in compact
+            for marker in (
+                "二次验证",
+                "额外校验",
+                "安全验证",
+                "身份核验",
+                "请先完成验证",
+                "扫码验证",
+            )
+        ):
+            return "additional_verification_required", "IDS 统一认证需要额外验证"
+
+        need_captcha_match = re.search(
+            r"(?i)\b(?:var\s+)?needCaptcha\s*[:=]\s*(?:['\"]([^'\"]*)['\"]|(true|false|\d+))",
+            raw,
+        )
+        need_captcha = False
+        if need_captcha_match:
+            raw_value = next(
+                (group for group in need_captcha_match.groups() if group is not None),
+                "",
+            )
+            need_captcha = str(raw_value).strip().lower() not in {
+                "",
+                "0",
+                "false",
+                "null",
+                "none",
+                "undefined",
+            }
+        visible_captcha_error = any(
+            marker in visible_plain.lower()
+            for marker in (
+                "请先输入验证码",
+                "请输入图形验证码",
+                "验证码不能为空",
+                "验证码不正确",
+                "验证码已失效",
+                "验证码已过期",
+                "验证码校验失败",
+                "图形验证码错误",
+                "需要验证码",
+                "captcha required",
+            )
+        )
+        if need_captcha or visible_captcha_error:
+            return "captcha_required", "IDS 统一认证需要验证码或额外校验"
         if status_code >= 500:
             return "ids_unavailable", f"IDS 统一认证暂时不可用（HTTP {status_code}）"
         if status_code in {401, 403}:
@@ -294,46 +349,52 @@ class HenuXkClient:
     def _login_via_ids(self) -> AuthResult:
         cas_auth_url = self._cas_auth_url()
         try:
-            login_page = self.session.get(cas_auth_url, allow_redirects=True, timeout=30)
-        except Exception as exc:
-            code = "ids_unavailable" if isinstance(exc, requests.RequestException) else "protocol_error"
-            return AuthResult(False, error_code=code, message=f"IDS 登录入口访问失败: {exc}")
-
-        login_text = self._decode_text(login_page)
-        error_code, message = self._ids_error(login_text, login_page.status_code)
-        if error_code != "service_error" or login_page.status_code >= 400:
-            return AuthResult(False, error_code=error_code, message=message)
-
-        # Reuse a session established by the first response without replacing
-        # an observed rejection with another request or network failure.
-        try:
+            self.session.get(cas_auth_url, allow_redirects=True, timeout=30)
             if self._check_logged_in():
                 return AuthResult(True, mode="ids_cas", message="IDS 统一认证登录成功")
         except Exception as exc:
-            return AuthResult(False, error_code="service_error", message=f"xk 登录态核验失败: {exc}")
+            return AuthResult(False, error_code="ids_unavailable", message=f"IDS 登录入口访问失败: {exc}")
 
         if not self.password:
             return AuthResult(False, error_code="missing_password", message="IDS 登录缺少密码")
 
         credentials_submitted = False
         try:
-            execution_match = re.search(r'name="execution" value="(.*?)"', login_text)
-            salt_match = re.search(r'id="pwdEncryptSalt" value="(.*?)"', login_text)
-            if not execution_match or not salt_match:
-                return AuthResult(
-                    False, error_code="protocol_error",
-                    message="IDS 登录页缺少 execution 或 pwdEncryptSalt",
-                )
+            self._clear_runtime_cookies()
+            login_page = self.session.get(cas_auth_url, timeout=30)
+            login_text = self._decode_text(login_page)
+            cas_fields = extract_cas_login_fields(login_text)
+            if not cas_fields["execution"] or not cas_fields["pwd_encrypt_salt"]:
+                error_code, message = self._ids_error(login_text, login_page.status_code)
+                if error_code == "service_error":
+                    error_code, message = classify_cas_login_page(
+                        login_text,
+                        status_code=login_page.status_code,
+                        final_url=str(getattr(login_page, "url", "") or ""),
+                    )
+                return AuthResult(False, error_code=error_code, message=message)
+            pre_auth_error_code, pre_auth_message = self._ids_error(
+                login_text,
+                login_page.status_code,
+            )
+            if pre_auth_error_code in {
+                "captcha_required",
+                "additional_verification_required",
+                "account_locked",
+                "rate_limited",
+                "access_denied",
+            }:
+                return AuthResult(False, error_code=pre_auth_error_code, message=pre_auth_message)
 
             form_data = {
                 "username": self.username,
-                "password": self._encrypt_password(self.password, salt_match.group(1)),
+                "password": self._encrypt_password(self.password, cas_fields["pwd_encrypt_salt"]),
                 "captcha": "",
                 "_eventId": "submit",
                 "cllt": "userNameLogin",
                 "dllt": "generalLogin",
                 "lt": "",
-                "execution": execution_match.group(1),
+                "execution": cas_fields["execution"],
             }
             credentials_submitted = True
             login_response = self.session.post(
@@ -342,17 +403,15 @@ class HenuXkClient:
                 allow_redirects=True,
                 timeout=35,
             )
-            if login_response.status_code >= 500:
-                return AuthResult(
-                    False, error_code="auth_state_unknown",
-                    message=f"IDS 登录请求已提交，结果未知（HTTP {login_response.status_code}）",
-                )
             if self._check_logged_in():
                 return AuthResult(True, mode="ids_cas", message="IDS 统一认证登录成功")
             error_code, message = self._ids_error(
                 self._decode_text(login_response),
                 login_response.status_code,
             )
+            if error_code in IDS_SAFE_FALLBACK_ERROR_CODES:
+                error_code = "auth_state_unknown"
+                message = f"{message}；认证请求已提交，结果未知"
             return AuthResult(False, error_code=error_code, message=message)
         except Exception as exc:
             if credentials_submitted:
@@ -361,18 +420,10 @@ class HenuXkClient:
                     error_code="auth_state_unknown",
                     message=f"IDS 登录请求已提交但结果未知: {exc}",
                 )
-            return AuthResult(False, error_code="protocol_error", message=f"IDS 登录页处理失败: {exc}")
+            return AuthResult(False, error_code="ids_unavailable", message=f"IDS 登录页访问失败: {exc}")
 
     def login(self) -> bool:
-        try:
-            has_session = self._check_logged_in()
-        except requests.RequestException:
-            self.auth_result = AuthResult(
-                False, error_code="network_error",
-                message="登录前会话检查网络不可用，本次未提交凭据",
-            )
-            return False
-        if has_session:
+        if self._check_logged_in():
             mode = self._saved_auth_mode if self._saved_auth_mode in {"ids_cas", "xk_kingo"} else (
                 "ids_cas" if extract_cas_cookies(self.session.cookies) else "xk_kingo"
             )
@@ -394,7 +445,7 @@ class HenuXkClient:
             self.auth_result = AuthResult(
                 False,
                 error_code=ids_result.error_code or "ids_auth_blocked",
-                message=f"{ids_result.message}。请先在浏览器完成验证或稍后重试，勿连续尝试",
+                message=f"{ids_result.message}。{IDS_FAIL_CLOSED_GUIDANCE}",
                 ids_error_code=ids_result.error_code,
                 ids_message=ids_result.message,
             )
@@ -639,21 +690,14 @@ def _save_output_file(stem: str, timestamp: str, text: str, ext: str = "html") -
 
 
 def _is_useful_schedule_page(page: dict[str, Any]) -> bool:
-    if page.get("invalid_auth") or page.get("invalid_request"):
+    if page.get("invalid_auth") or page.get("invalid_request") or int(page.get("status_code") or 200) >= 400:
         return False
-
-    text = str(page.get("text", ""))
-    title_lower = str(page.get("title", "")).lower()
-
-    if any(keyword in title_lower for keyword in ("课表", "排课", "timetable", "kb", "课程表")):
-        return True
-    if any(keyword in text for keyword in ("课表", "课程", "星期", "周一", "周二", "学年学期")):
-        return True
-    if re.search(r"\d+\s*-\s*\d+周\s*[一二三四五六日天]\[\d", text):
-        return True
-    if "id='mytable'" in text or 'id="mytable"' in text:
-        return True
-    return False
+    # A heading or login/menu page is insufficient. Use the same grid/list
+    # parser that creates the snapshot, and keep searching if it cannot parse.
+    try:
+        return bool(parse_schedule_grid_html(str(page.get("text", ""))).get("schedule"))
+    except (ValueError, TypeError, ParserError):
+        return False
 
 
 def run_fetch(
@@ -663,8 +707,11 @@ def run_fetch(
     schedule_url: str | None = None,
     xn: str | None = None,
     xq: str | None = None,
+    saved_cookies: dict[str, Any] | None = None,
+    cookie_saver: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    cookies = load_json(COOKIE_FILE)
+    # Respect the facade's subject-aware jar, including an explicit empty jar.
+    cookies = load_json(COOKIE_FILE) if saved_cookies is None else saved_cookies
     client = HenuXkClient(student_id, password, cookies or None)
 
     if not client.login():
@@ -678,18 +725,23 @@ def run_fetch(
     if not context.get("authenticated"):
         return {
             "success": False,
-            "msg": "已进入系统但仍为游客态(kingo.guest)，无法查看个人课表",
+            "error_code": context.get("error_code") or "session_expired",
+            "msg": "无法确认本人教务登录态，本次未读取课表，请重新登录",
             "login_id": context.get("login_id", ""),
             "user_type": context.get("user_type", ""),
             "auth": client.get_auth_info(),
         }
 
-    save_json(COOKIE_FILE, client.get_cookies())
+    if cookie_saver is None:
+        save_json(COOKIE_FILE, client.get_cookies())
+    else:
+        cookie_saver(client.get_cookies())
 
     home_result = client.fetch_page(home_url)
     if home_result["invalid_auth"]:
         return {
             "success": False,
+            "error_code": "session_expired",
             "msg": "登录后访问首页仍提示未登录，可能会话失效",
             "auth": client.get_auth_info(),
         }
@@ -784,7 +836,6 @@ def run_fetch(
                     seen_urls.add(data_url)
                     deduped_urls.append((label, data_url))
 
-                student_data_pages: dict[str, dict[str, Any]] = {}
                 # 优先尝试新版列表接口，失败后再尝试二维表
                 deduped_urls = sorted(deduped_urls, key=lambda item: 0 if item[0] == "list" else 1)
 
@@ -792,24 +843,12 @@ def run_fetch(
                 for label, data_url in deduped_urls:
                     page = client.fetch_page(data_url, referer=referer_url)
                     _record(page, f"student_schedule_data_{label}")
-                    student_data_pages[label] = page
-
                     if _is_useful_schedule_page(page):
                         chosen = page
                         generated_files[f"schedule_{label}_file"] = _save_output_file(
                             f"schedule_{label}", timestamp, page["text"], "html"
                         )
                         break
-
-                if chosen is None:
-                    for label in ("list", "grid"):
-                        page = student_data_pages.get(label)
-                        if page and not page["invalid_auth"] and not page["invalid_request"]:
-                            chosen = page
-                            generated_files[f"schedule_{label}_file"] = _save_output_file(
-                                f"schedule_{label}", timestamp, page["text"], "html"
-                            )
-                            break
 
         if chosen is None:
             urls = client.discover_schedule_urls(home_result["text"], user_type=str(context.get("user_type", "")))
@@ -845,9 +884,20 @@ def run_fetch(
         except Exception as exc:
             clean_schedule_error = str(exc)
 
+    success = bool(clean_schedule_json)
+    error_code = ""
+    if success:
+        message = "已同步并解析课表"
+    elif any(page["invalid_auth"] for page in tried):
+        error_code = "session_expired"
+        message = "课表请求登录态已失效，请在安全界面重新登录"
+    else:
+        error_code = "schedule_parse_failed"
+        message = "已登录，但未获取可解析的课表数据，请稍后重试或指定学年学期"
     return {
-        "success": bool(chosen),
-        "msg": "已抓取课表页面" if chosen else "已登录，但未自动识别到课表页面，请手动指定 --schedule-url",
+        "success": success,
+        "msg": message,
+        "error_code": error_code,
         "auth": client.get_auth_info(),
         "login_id": context.get("login_id", ""),
         "user_type": context.get("user_type", ""),

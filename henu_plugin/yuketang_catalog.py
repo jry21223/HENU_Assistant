@@ -285,6 +285,8 @@ class RainCatalog:
                 activity['deadline_china'] = snapshot.quiz['deadline_china']
                 activity['expired'] = snapshot.quiz['expired']
             activity['metadata_revision'] = snapshot.quiz['metadata_revision']
+            if snapshot.quiz['status'] == 1:
+                activity['submission_revision'] = snapshot.quiz['submission_revision']
             activity['can_start'] = snapshot.quiz['status'] == 0 and not activity['expired']
             activity['can_continue'] = snapshot.quiz['status'] == 1 and not activity['expired']
             if snapshot.quiz['status'] == 2:
@@ -298,6 +300,7 @@ class RainCatalog:
                 activity['availability'] = {0: 'not_started', 1: 'in_progress'}.get(snapshot.quiz['status'], 'unknown')
             activity['display_status'] = activity['status_label']
             if snapshot.quiz['status'] == 1:
+                activity['paper_revision'] = snapshot.quiz['paper_revision']
                 backend['saved'] = 'verified' if snapshot.quiz['saved_count'] == snapshot.quiz['question_count'] else 'partial'
         elif activity['status_label'] == '已交卷':
             backend['submission'] = 'submitted'

@@ -112,7 +112,10 @@ def _actions(plugin, owner, query_id, specs):
             "group": group,
             "expires": time.monotonic() + 300,
         }
-        rows.append({"id": handle, "label": str(label)[:10]})
+        row = {"id": handle, "label": str(label)[:10]}
+        if payload['kind'] in {'exam_start', 'exam_submit'}:
+            row['without_modal'] = True
+        rows.append(row)
     while len(state) > 2048:
         state.pop(next(iter(state)))
     return {"owner": owner[3], "actions": rows}
@@ -125,6 +128,13 @@ async def actions(plugin, ctx, specs):
         ctx.query_id,
         specs,
     )
+
+
+def scoped_actions(plugin, owner, query_id, specs):
+    wire = _actions(plugin, owner, query_id, specs)
+    if wire:
+        wire['require_keyboard'] = True
+    return wire
 
 
 async def confirmation_actions(
@@ -196,6 +206,14 @@ async def handle(plugin, ctx, text=None):
     if not item or item["owner"] != owner or item["query"] == ctx.query_id:
         await tell(ctx, "按钮已失效或不属于当前会话，请重新查询。")
         return True
+    if item['payload']['kind'] in {'exam_start', 'exam_submit'}:
+        variables = await ctx.get_query_vars()
+        if variables.get('_henu_exam_callback') != match[1]:
+            await tell(ctx, "请点卡片上的确认按钮。")
+            return True
+        if item.get('used'):
+            return True
+        item['used'] = True
     # Consume the whole card before the first await. Confirm/cancel and two seat
     # choices cannot both dispatch; network uncertainty never restores a button.
     for handle, sibling in list(state.items()):
@@ -209,6 +227,10 @@ async def handle(plugin, ctx, text=None):
             item["expires"],
             _action_fingerprint(item["payload"]),
         )
+        rain = getattr(plugin, '_rain_entry', None)
+        kind = item["payload"]["kind"]
+        if rain is not None and not kind.startswith('rain_') and kind not in {'pending_confirm', 'pending_cancel'}:
+            rain.leave_topic(owner)
         await dispatch(plugin, ctx, item["payload"], receipt=receipt)
     except Exception as exc:
         print("[henu.buttons] " + type(exc).__name__, flush=True)
@@ -217,6 +239,12 @@ async def handle(plugin, ctx, text=None):
 
 
 async def dispatch(plugin, ctx, payload, *, receipt=None):
+    if payload['kind'] in {'exam_start', 'exam_submit'}:
+        coordinator = getattr(plugin, 'exam_coordinator', None)
+        bot = str(await ctx.get_bot_uuid() or '')
+        if coordinator and receipt is not None and receipt.matches(ctx, bot, payload):
+            await coordinator.confirm(ctx, receipt.owner, payload)
+        return
     if payload['kind'].startswith('rain_'):
         from henu_plugin.rain_entry import dispatch_rain
         return await dispatch_rain(plugin, ctx, payload, receipt=receipt)
@@ -264,6 +292,9 @@ async def dispatch(plugin, ctx, payload, *, receipt=None):
         if not check.ok or pending.get("conversation") != conversation_context(session):
             await tell(ctx, "这张确认卡已失效，请重新发起操作。")
             return
+        rain = getattr(plugin, "_rain_entry", None)
+        if rain is not None and receipt is not None and not pending["command"].startswith("yuketang "):
+            rain.leave_topic(receipt.owner)
         if payload["kind"] == "pending_cancel":
             await plugin.set_plugin_storage(storage_key, b"{}")
             await tell(ctx, "已取消，本次没有提交。")

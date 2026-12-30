@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import json
 import shlex
 from typing import Any
@@ -116,61 +117,72 @@ class QuizFlow:
             return result
 
     async def confirmed(self, spec: Any, pending: dict[str, Any]) -> dict[str, Any]:
-        from henu_plugin.confirmation import conversation_context, validate_pending_operation
         async with self.lock:
-            selection = pending.get('rain_entry_selection')
-            def selection_valid():
-                if not selection:
-                    return True
-                from henu_plugin.rain_entry import entry
-                coordinator = entry(self.plugin)
-                state = coordinator.valid(tuple(selection.get('owner') or []))
-                return (state is not None and state.version == selection.get('version')
-                    and state.generation == selection.get('generation')
-                    and state.preview_command == pending.get('command')
-                    and coordinator.target((state.detail or {}).get('activity') or {}) == selection.get('target'))
+            factory = getattr(self.tool, "_confirmation_lock", None)
+            shared = factory(self.owner) if callable(factory) else nullcontext()
+            async with shared:
+                return await self._confirmed_under_locks(spec, pending)
+
+    async def _confirmed_under_locks(self, spec: Any, pending: dict[str, Any]) -> dict[str, Any]:
+        from henu_plugin.confirmation import conversation_context, validate_pending_operation
+        selection = pending.get('rain_entry_selection')
+        def selection_valid():
+            if not selection:
+                return True
+            from henu_plugin.rain_entry import entry
+            coordinator = entry(self.plugin)
+            state = coordinator.valid(tuple(selection.get('owner') or []))
+            return (state is not None and state.version == selection.get('version')
+                and state.generation == selection.get('generation')
+                and state.preview_command == pending.get('command')
+                and coordinator.target((state.detail or {}).get('activity') or {}) == selection.get('target'))
+        if not selection_valid():
+            return self.failure('rain_selection_changed', '列表或开始预览已更新、过期或未成功展示，请重新选择测评。')
+        # Another request may have consumed or replaced this confirmation
+        # while this request was waiting for the per-user lock.
+        current = await self.tool._load_pending(self.owner)
+        check = validate_pending_operation(current, token=pending.get("token", ""),
+            storage_key=self.owner, canonical_command=spec.raw, query_id=self.query_id)
+        if not check.ok:
+            return self.failure("quiz_confirmation_invalid", check.message)
+        pending = current
+        if pending.get("conversation") != conversation_context(self.session):
+            return self.failure("quiz_confirmation_invalid", "请回到发起操作的原私聊确认。")
+        operation = pending.get("quiz_operation")
+        if not isinstance(operation, dict):
+            return self.failure("quiz_confirmation_invalid", "测验确认缺少目标快照，请重新发起。")
+        preview = await self.execute(self.preview_command(spec), internal=True)
+        if not preview.get("success"):
+            return preview
+        if operation != preview.get("quiz_write"):
+            return self.failure("quiz_revision_changed", "测验、登录主体或已保存答案已变化，请重新核对并确认。")
+        try:
+            if not await self.reconcile(preview["quiz"]):
+                return self.failure("quiz_write_pending", "此前测验写入尚未核对，已拒绝重复执行。")
             if not selection_valid():
-                return self.failure('rain_selection_changed', '列表或开始预览已更新、过期或未成功展示，请重新选择测评。')
-            # Another request may have consumed or replaced this confirmation
-            # while this request was waiting for the per-user lock.
-            current = await self.tool._load_pending(self.owner)
-            check = validate_pending_operation(current, token=pending.get("token", ""),
-                storage_key=self.owner, canonical_command=spec.raw, query_id=self.query_id)
-            if not check.ok:
-                return self.failure("quiz_confirmation_invalid", check.message)
-            pending = current
-            if pending.get("conversation") != conversation_context(self.session):
-                return self.failure("quiz_confirmation_invalid", "请回到发起操作的原私聊确认。")
-            operation = pending.get("quiz_operation")
-            if not isinstance(operation, dict):
-                return self.failure("quiz_confirmation_invalid", "测验确认缺少目标快照，请重新发起。")
-            preview = await self.execute(self.preview_command(spec), internal=True)
-            if not preview.get("success"):
-                return preview
-            if operation != preview.get("quiz_write"):
-                return self.failure("quiz_revision_changed", "测验、登录主体或已保存答案已变化，请重新核对并确认。")
-            try:
-                if not await self.reconcile(preview["quiz"]):
-                    return self.failure("quiz_write_pending", "此前测验写入尚未核对，已拒绝重复执行。")
-                if not selection_valid():
-                    return self.failure('rain_selection_changed', '测评选择已变化，请重新查看开始预览。')
-                # Persist the fence and consume this confirmation BEFORE any POST.
-                await self.store(operation)
-                await self.plugin.set_plugin_storage(f"user:{self.owner}:pending_operation", b"{}")
-            except Exception:
-                return self.failure("quiz_journal_unavailable", "确认或写入记录无法持久保存，本次未进行写操作。")
-            token = QUIZ_WRITE_AUTH.set((self.owner, operation["operation"], operation["quiz_id"], operation["revision"]))
-            guard_token = QUIZ_SELECTION_GUARD.set(selection_valid)
-            try:
-                result = await self.execute(spec.raw)
-            finally:
-                QUIZ_WRITE_AUTH.reset(token)
-                QUIZ_SELECTION_GUARD.reset(guard_token)
-            actual = result.get("tool_result", result)
-            try:
-                if actual.get("success") or actual.get("external_attempted") is False:
-                    await self.store({})
-            except Exception:
-                result["quiz_journal_cleanup_pending"] = True
-                result["retry_safe"] = False
-            return result
+                return self.failure('rain_selection_changed', '测评选择已变化，请重新查看开始预览。')
+            # Persist the fence and consume this confirmation BEFORE any POST.
+            await self.store(operation)
+            await self.plugin.set_plugin_storage(f"user:{self.owner}:pending_operation", b"{}")
+        except Exception:
+            return self.failure("quiz_journal_unavailable", "确认或写入记录无法持久保存，本次未进行写操作。")
+        token = QUIZ_WRITE_AUTH.set((self.owner, operation["operation"], operation["quiz_id"], operation["revision"]))
+        guard_token = QUIZ_SELECTION_GUARD.set(selection_valid)
+        try:
+            result = await self.execute(spec.raw)
+        finally:
+            QUIZ_WRITE_AUTH.reset(token)
+            QUIZ_SELECTION_GUARD.reset(guard_token)
+        actual = result.get("tool_result", result)
+        if (selection and selection_valid() and operation["operation"] == "start"
+                and actual.get("success") and actual.get("external_committed") is True
+                and (actual.get("quiz") or {}).get("status") == 1):
+            from henu_plugin.rain_entry import entry
+            entry(self.plugin).remember_started_quiz(tuple(selection["owner"]))
+        try:
+            if actual.get("success") or actual.get("external_attempted") is False:
+                await self.store({})
+        except Exception:
+            result["quiz_journal_cleanup_pending"] = True
+            result["retry_safe"] = False
+        return result

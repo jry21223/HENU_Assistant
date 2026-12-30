@@ -4,7 +4,7 @@ metadata:
   author: jry21223
   name: henu_assistant
   repository: "https://github.com/jry21223/HENU_Assistant"
-  version: 2.0.5
+  version: 2.1.1
   description:
     en_US: "Henan University assistant for Langbot with per-QQ isolation, fresh request time context, fail-closed storage, and confirmed external writes."
     zh_Hans: "河南大学校园助手 Langbot 插件版：按 QQ 隔离数据、每请求刷新时间上下文、Storage 故障闭锁、外部写操作二次确认。"
@@ -13,7 +13,31 @@ metadata:
     zh_Hans: 河大校园助手
   icon: assets/01BA54CCD777C196C1826E2478DC03DB.jpg
 spec:
-  config: []
+  config:
+    - name: qq_cards_enabled
+      type: boolean
+      default: true
+      label:
+        en_US: Campus result cards
+        zh_Hans: 校园查询卡片
+    - name: qq_cards_native
+      type: boolean
+      default: false
+      label:
+        en_US: Native QQ Markdown (requires SDK and adapter patch)
+        zh_Hans: 原生 QQ Markdown（需配套 SDK 与适配器）
+    - name: qq_cards_buttons
+      type: boolean
+      default: false
+      label:
+        en_US: Read-only command buttons (requires confirmed permission)
+        zh_Hans: 只读指令按钮（确认权限后启用）
+    - name: qq_cards_native_bots
+      type: array[string]
+      default: []
+      label:
+        en_US: QQ Official bot UUIDs with reviewed card adapter
+        zh_Hans: 已核实卡片适配器的 QQ 官方 bot UUID
   components:
     EventListener:
       fromDirs:

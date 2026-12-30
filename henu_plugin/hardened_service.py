@@ -1,27 +1,57 @@
 """Production hardening overrides for the LangBot plugin service."""
+
 from __future__ import annotations
 
-import contextlib
+import datetime as dt
 import hashlib
 import json
+import time
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import mcp_server
-from henu_mcp import runtime as henu_runtime
+from henu_mcp import api as henu_api
 from henu_mcp.tools import server_impl
+from henu_mcp.core.schedule_cleaner import WEEKDAY_ORDER
 from henu_plugin import service as _base
 from henu_plugin.cache import (
     LIBRARY_QUERY_CACHE,
     SCHEDULE_CACHE,
     SEMINAR_QUERY_CACHE,
 )
-from henu_plugin.storage_adapter import (
-    SHARED_CALIBRATION_FILE,
-    SHARED_PERIOD_TIME_FILE,
-    UserStoragePaths,
-)
+
+
+SCHEDULE_SNAPSHOT_MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+def _read_schedule_snapshot(path: Path) -> tuple[str, dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "missing", {}
+    except (OSError, ValueError):
+        return "invalid", {}
+    schedule = data.get("schedule") if isinstance(data, dict) else None
+    if (
+        not isinstance(schedule, dict)
+        or not schedule
+        or not set(schedule).issubset(WEEKDAY_ORDER)
+        or any(
+            not isinstance(items, list)
+            or any(not isinstance(item, dict) or not str(item.get("course") or "").strip() for item in items)
+            for items in schedule.values()
+        )
+    ):
+        return "invalid", {}
+    try:
+        generated = dt.datetime.fromisoformat(str(data.get("generated_at") or ""))
+        if generated.tzinfo is None:
+            generated = generated.replace(tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        age = time.time() - generated.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return "expired", data
+    state = "fresh" if -300 <= age <= SCHEDULE_SNAPSHOT_MAX_AGE_SECONDS else "expired"
+    return state, data
 
 
 class HardenedHenuPluginService(_base.HenuPluginService):
@@ -39,25 +69,21 @@ class HardenedHenuPluginService(_base.HenuPluginService):
                 "msg": str(exc),
             }
 
+    async def run_tool_async(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return await super().run_tool_async(*args, **kwargs)
+        except (RuntimeError, ValueError) as exc:
+            return {
+                "success": False,
+                "error_code": "identity_or_storage_context_invalid",
+                "msg": str(exc),
+            }
+
     def _resolve_identity(self, session, identity_hint=None):
-        hint = identity_hint or {}
-        launcher_type = getattr(
-            getattr(session, "launcher_type", ""),
-            "value",
-            getattr(session, "launcher_type", ""),
+        return super()._resolve_identity(
+            session,
+            identity_hint=identity_hint or {},
         )
-        launcher_type = str(launcher_type or "").lower()
-        sender_id = _base._clean_session_id(
-            hint.get("sender_id")
-        ) or _base._clean_session_id(getattr(session, "sender_id", ""))
-        launcher_id = _base._clean_session_id(
-            hint.get("launcher_id")
-        ) or _base._clean_session_id(getattr(session, "launcher_id", ""))
-        if launcher_type == "group" and not sender_id:
-            raise RuntimeError("群聊缺少 sender_id，拒绝访问个人 Storage")
-        if not sender_id and not launcher_id:
-            raise RuntimeError("无法确认当前用户身份，拒绝访问 Storage")
-        return super()._resolve_identity(session, identity_hint=hint)
 
     @classmethod
     def _effective_timezone(cls, requested: str) -> tuple[str, bool]:
@@ -71,7 +97,7 @@ class HardenedHenuPluginService(_base.HenuPluginService):
     def get_time_snapshot(self, timezone: str = CAMPUS_TIMEZONE) -> dict[str, Any]:
         requested = str(timezone or self.CAMPUS_TIMEZONE).strip() or self.CAMPUS_TIMEZONE
         effective, fallback = self._effective_timezone(requested)
-        snapshot = mcp_server.get_server_time(timezone=effective)
+        snapshot = henu_api.get_server_time(timezone=effective)
         if not isinstance(snapshot, dict):
             return {
                 "success": False,
@@ -108,9 +134,8 @@ class HardenedHenuPluginService(_base.HenuPluginService):
             "server_time": server_time,
         }
 
-    def _henu_cli(self, params: dict[str, Any]) -> dict[str, Any]:
-        result = super()._henu_cli(params)
-        return self._sanitize_cli_examples(result)
+    def _finalize_cli_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        return self._sanitize_cli_examples(super()._finalize_cli_result(result))
 
     @classmethod
     def _sanitize_cli_examples(cls, value: Any) -> Any:
@@ -128,34 +153,76 @@ class HardenedHenuPluginService(_base.HenuPluginService):
     def _schedule_revision(paths: Any) -> str:
         candidates = []
         if paths is not None:
-            path = getattr(paths, "schedule_file", None)
-            if isinstance(path, Path) and path.exists():
-                stat = path.stat()
-                candidates.append(f"{stat.st_mtime_ns}:{stat.st_size}")
+            source_paths = [getattr(paths, "schedule_file", None)]
+            if getattr(paths, "output_dir", None):
+                source_paths.append(paths.output_dir / "schedule_clean_latest.json")
+            for path in source_paths:
+                if isinstance(path, Path) and path.exists():
+                    stat = path.stat()
+                    candidates.append(f"{stat.st_mtime_ns}:{stat.st_size}")
         return "|".join(candidates) or "none"
 
     def _restore_schedule_from_storage(self) -> Any:
         paths = _base.get_current_user_paths()
         if not paths or not paths.output_dir:
             return paths
-        schedule_files = list(paths.output_dir.glob("schedule_clean_*.json"))
-        if not schedule_files and paths.schedule_file.exists():
+        target = paths.output_dir / "schedule_clean_latest.json"
+        if not target.exists() and paths.schedule_file.exists():
             try:
-                schedule_data = json.loads(
-                    paths.schedule_file.read_text(encoding="utf-8")
-                )
-                target = paths.output_dir / "schedule_clean_latest.json"
-                target.write_text(
-                    json.dumps(schedule_data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-            except Exception:
+                state, schedule_data = _read_schedule_snapshot(paths.schedule_file)
+                bound_sid = str(server_impl._effective_profile().get("student_id") or "").strip()
+                if state in {"fresh", "expired"} and bound_sid and str(schedule_data.get("_subject_student_id") or "").strip() == bound_sid:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(
+                        json.dumps(schedule_data, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+            except OSError:
                 pass
         return paths
 
+    def _refresh_schedule_if_needed(self, paths: Any, *, auto_calibrate: bool) -> dict[str, Any] | None:
+        if not paths or not paths.output_dir:
+            return None
+        latest = paths.output_dir / "schedule_clean_latest.json"
+        state, _snapshot = _read_schedule_snapshot(latest)
+        if state == "fresh":
+            return None
+        profile = server_impl._effective_profile()
+        bound = bool(_base._text(profile.get("student_id")))
+        if not bound or not profile.get("password"):
+            return {
+                "success": False,
+                "error_code": "account_required",
+                "account_bound": bound,
+                "msg": "缺少可用账号，请先在安全界面绑定账号",
+            }
+        refreshed = self._sync_schedule({"auto_calibrate": auto_calibrate})
+        if not refreshed.get("success"):
+            failure = dict(refreshed)
+            failure["account_bound"] = True
+            failure["schedule_refresh_reason"] = state
+            failure["error_code"] = (
+                _base._text(failure.get("error_code"))
+                or _base._text((failure.get("auth") or {}).get("error_code"))
+                or "schedule_sync_failed"
+            )
+            failure["msg"] = f"账号已绑定，课表同步失败：{_base._text(failure.get('msg')) or '未获取可用数据'}"
+            return failure
+        if _read_schedule_snapshot(latest)[0] != "fresh":
+            return {
+                "success": False,
+                "error_code": "schedule_refresh_incomplete",
+                "account_bound": True,
+                "msg": "账号已绑定，但同步未生成可用课表，请稍后重试",
+            }
+        return None
+
     def _schedule_query(self, params: dict[str, Any]) -> dict[str, Any]:
         identity = getattr(_base._CURRENT_IDENTITY, "value", None)
-        view = _base._text(params.get("view")) or "current"
+        view = (_base._text(params.get("view")) or "current").lower()
+        if view not in {"current", "day", "week", "full"}:
+            return {"success": False, "msg": "view 仅支持 current/day/week/full"}
         requested_timezone = (
             _base._text(params.get("timezone")) or self.CAMPUS_TIMEZONE
         )
@@ -163,18 +230,25 @@ class HardenedHenuPluginService(_base.HenuPluginService):
         target_date = _base._text(params.get("target_date")) or ""
         auto_calibrate = _base._bool(params.get("auto_calibrate"), True)
         paths = self._restore_schedule_from_storage()
+        failure = self._refresh_schedule_if_needed(paths, auto_calibrate=auto_calibrate)
+        if failure is not None:
+            return failure
 
         cache_key = ""
         if identity and view in {"week", "full"}:
+            calendar_date = (
+                (self.get_time_snapshot(timezone).get("teaching_week") or {}).get("date", "")
+                if view == "week" else ""
+            )
             cache_key = (
                 f"user:{identity.storage_key}:schedule:{view}:{server_impl._now_dt(timezone).date().isoformat()}:"
-                f"{timezone}:{int(auto_calibrate)}:{self._schedule_revision(paths)}"
+                f"{timezone}:{int(auto_calibrate)}:{self._schedule_revision(paths)}:{calendar_date}"
             )
             cached = SCHEDULE_CACHE.get(cache_key)
             if cached is not None:
                 return cached
 
-        result = mcp_server.schedule_query(
+        result = henu_api.schedule_query(
             view=view,
             timezone=timezone,
             target_date=target_date,
@@ -222,7 +296,19 @@ class HardenedHenuPluginService(_base.HenuPluginService):
             if cached is not None:
                 return cached
 
-        result = mcp_server.library_query(**normalized)
+        if view == "plan":
+            normalized["view"] = "seats"
+        result = henu_api.library_query(**normalized)
+        if view == "plan" and isinstance(result, dict) and params.get("seat_no"):
+            target = str(params["seat_no"]).lstrip("0") or "0"
+            result = dict(result)
+            result["seats"] = [
+                seat
+                for seat in result.get("seats", [])
+                if (str(seat.get("no") or seat.get("seat_no") or "").lstrip("0") or "0")
+                == target
+            ]
+            result["returned_count"] = len(result["seats"])
         if cache_key and isinstance(result, dict) and result.get("success"):
             LIBRARY_QUERY_CACHE.set(
                 cache_key,
@@ -266,7 +352,7 @@ class HardenedHenuPluginService(_base.HenuPluginService):
             if cached is not None:
                 return cached
 
-        result = mcp_server.seminar_query(**normalized)
+        result = henu_api.seminar_query(**normalized)
         if cache_key and isinstance(result, dict) and result.get("success"):
             SEMINAR_QUERY_CACHE.set(cache_key, result, ttl_seconds=30.0)
         return result
@@ -286,7 +372,10 @@ class HardenedHenuPluginService(_base.HenuPluginService):
         )
         return super()._smart_course_selection(bounded)
 
-    def _course_monitor_run(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _course_monitor_limit_error(
+        self,
+        params: dict[str, Any],
+    ) -> dict[str, Any] | None:
         max_checks = _base._int(params.get("max_checks"), 1)
         duration = _base._int(params.get("duration_seconds"), 0)
         if max_checks > 3 or duration > 180:
@@ -295,6 +384,12 @@ class HardenedHenuPluginService(_base.HenuPluginService):
                 "error_code": "limit_exceeded",
                 "msg": "LangBot 同步 Tool 最多检查 3 次或运行 180 秒；长期监控请使用外部任务。",
             }
+        return None
+
+    def _course_monitor_run(self, params: dict[str, Any]) -> dict[str, Any]:
+        limit_error = self._course_monitor_limit_error(params)
+        if limit_error is not None:
+            return limit_error
         return super()._course_monitor_run(params)
 
     def _library_reserve(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -307,38 +402,3 @@ class HardenedHenuPluginService(_base.HenuPluginService):
                 "msg": "单次确认最多尝试 30 次，重试间隔最多 10 秒。",
             }
         return super()._library_reserve(params)
-
-    @contextlib.contextmanager
-    def _activate_user_storage(self, paths: UserStoragePaths):
-        paths.user_root.mkdir(parents=True, exist_ok=True)
-        paths.output_dir.mkdir(parents=True, exist_ok=True)
-
-        import campus_core.storage_paths as storage_paths
-
-        storage_paths.set_base_dir(self.base_dir)
-        shared_dir = paths.shared_data_dir
-        shared_dir.mkdir(parents=True, exist_ok=True)
-
-        with _base._RUNTIME_STATE_LOCK:
-            original_state = henu_runtime.snapshot_runtime_paths()
-            original_worker = server_impl._ensure_seminar_auto_signin_worker
-            try:
-                henu_runtime.set_runtime_paths(
-                    xk_cookie_file=paths.xk_cookie_file,
-                    profile_file=paths.profile_file,
-                    output_dir=paths.output_dir,
-                    library_cookie_file=paths.library_cookie_file,
-                    seminar_signin_task_file=paths.seminar_signin_task_file,
-                    hebao_token_file=paths.yunfz_token_file,
-                    cas_cookie_file=paths.cas_cookie_file,
-                    period_time_file=shared_dir / SHARED_PERIOD_TIME_FILE,
-                    period_calibration_state_file=shared_dir / SHARED_CALIBRATION_FILE,
-                    xiqueer_request_file=paths.xiqueer_request_file,
-                )
-                server_impl._ensure_seminar_auto_signin_worker = (
-                    self._noop_auto_signin_worker
-                )
-                yield
-            finally:
-                henu_runtime.restore_runtime_paths(original_state)
-                server_impl._ensure_seminar_auto_signin_worker = original_worker

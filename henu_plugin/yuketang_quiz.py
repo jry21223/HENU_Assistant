@@ -261,6 +261,8 @@ class RainQuiz:
     def _save_plan(self, state: QuizSnapshot, revision: str, text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if state.quiz["status"] != 1:
             raise QuizError("quiz_not_active", "只有正在作答的测验可以保存草稿。")
+        if state.quiz.get("expired"):
+            raise QuizError("quiz_expired", "测验已截止，未保存草稿。")
         if not revision or revision != state.quiz["paper_revision"]:
             raise QuizError("quiz_revision_changed", "题面或登录主体已变化，请重新取题后保存。")
         def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -276,6 +278,12 @@ class RainQuiz:
             answers = json.loads(text, object_pairs_hook=unique_object)
         except (ValueError, TypeError):
             raise QuizError("quiz_answer_invalid", "答案 JSON 无效、重复或过大；未保存。") from None
+        if isinstance(answers, dict) and set(answers) == {"numbered_lines"} and isinstance(answers["numbered_lines"], str):
+            from henu_plugin.quiz_answers import numbered_answers
+            try:
+                answers = numbered_answers(answers["numbered_lines"], state.questions)
+            except ValueError as exc:
+                raise QuizError("quiz_answer_invalid", str(exc)) from None
         questions = {question["problem_id"]: question for question in state.questions}
         if not isinstance(answers, dict) or not answers or set(answers) - set(questions):
             raise QuizError("quiz_answer_invalid", "答案必须按当前测验的准确问题编号组织。")
