@@ -11,13 +11,12 @@ from datetime import datetime
 from .models import (
     ResourceRecord,
     build_resource_id,
-    matches_campus,
 )
 from .storage import (
-    ResourceBundle,
     get_resource_record,
     load_resources,
     lookup_by_alias,
+    ResourceBundle,
     upsert_resource_bundles,
 )
 
@@ -83,9 +82,12 @@ def search_resources(
         for rid in matched_ids:
             record = get_resource(rid)
             if record and rid not in seen_ids:
+                # Exact aliases must obey the same scope as fuzzy matches.
                 if resource_type and record.resource_type != resource_type:
                     continue
-                if not matches_campus(record.location, campus_code):
+                if campus_code and record.location.get("campusCode", record.location.get("campus_code", "")) != campus_code:
+                    continue
+                if building_code and record.location.get("buildingCode", record.location.get("building_code", "")) != building_code:
                     continue
                 results.append(record)
                 seen_ids.add(rid)
@@ -100,7 +102,7 @@ def search_resources(
 
         # campus_code 过滤
         loc = d.get("location", {})
-        if not matches_campus(loc, campus_code):
+        if campus_code and loc.get("campusCode", loc.get("campus_code", "")) != campus_code:
             continue
         if building_code and loc.get("buildingCode", loc.get("building_code", "")) != building_code:
             continue

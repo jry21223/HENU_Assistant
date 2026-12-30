@@ -99,10 +99,11 @@ def _parse_schedule_grid_doc(doc: html.HtmlElement) -> dict[str, Any]:
     table = tables[0]
     rows = table.xpath(".//tr")
     weekdays = _extract_weekdays(table)
-    if not weekdays:
+    if not weekdays or not set(weekdays).issubset(WEEKDAY_ORDER):
         raise ValueError("未解析到星期表头")
 
     schedule: dict[str, list[dict[str, str]]] = {day: [] for day in weekdays}
+    supported_rows = 0
 
     for row in rows[1:]:
         tds = row.xpath("./td")
@@ -130,14 +131,21 @@ def _parse_schedule_grid_doc(doc: html.HtmlElement) -> dict[str, Any]:
             elif slot_key == "五":
                 section = "晚上"
 
+        weekday_cells = tds[start_idx : start_idx + len(weekdays)]
         if slot_key not in SLOT_FALLBACK:
+            if any(_norm_no_space("".join(td.xpath(".//text()"))) for td in weekday_cells):
+                raise ValueError("课表存在非空课程格，但时段格式无法解析")
             continue
 
-        weekday_cells = tds[start_idx : start_idx + len(weekdays)]
+        if len(weekday_cells) != len(weekdays):
+            raise ValueError("课表时段行的星期列不完整")
+        supported_rows += 1
         for idx, td in enumerate(weekday_cells):
             day = weekdays[idx]
             blocks = td.xpath(".//div[.//font]")
             if not blocks:
+                if _norm_no_space("".join(td.xpath(".//text()"))):
+                    raise ValueError("课表存在非空课程格，但课程格式无法解析")
                 continue
 
             for block in blocks:
@@ -162,6 +170,9 @@ def _parse_schedule_grid_doc(doc: html.HtmlElement) -> dict[str, Any]:
                         "location": location,
                     }
                 )
+
+    if not supported_rows:
+        raise ValueError("未解析到结构完整的课表时段行")
 
     for day, items in schedule.items():
         items.sort(key=lambda row: SLOT_ORDER.get(row.get("period_key", ""), 99))

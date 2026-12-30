@@ -1,4 +1,5 @@
 """Resolve a real user's plain confirmation; tokens remain server-side."""
+
 from __future__ import annotations
 
 import asyncio
@@ -9,9 +10,9 @@ from langbot_plugin.api.entities.builtin.platform.message import MessageChain, P
 from langbot_plugin.api.entities.builtin.provider.session import Session, LauncherTypes
 
 from henu_mcp.core.secure_storage import decrypt_value
+from henu_plugin.card_delivery import private_only_request
 from henu_plugin.confirmation import conversation_context, validate_pending_operation
 from henu_plugin.qq_cards import reply_card
-from henu_plugin.background import create_background_task
 
 
 CONFIRM_WORDS = {'确认', '确认操作', '确认绑定', '确认雨课堂绑定'}
@@ -47,6 +48,7 @@ class ConfirmationShortcut:
         storage_key = re.sub(r'[^0-9A-Za-z._-]+', '_', sender).strip('._-')
         plugin = self.listener.plugin
         choices = []
+        receipt = None
         records = [('operation', f'user:{storage_key}:pending_operation', storage_key)]
         if not is_group:
             records.append(('binding', f'user:{sender}:yuketang_pending_credentials', sender))
@@ -67,9 +69,21 @@ class ConfirmationShortcut:
                 pending = json.loads(decrypt_value(raw) if kind == 'binding' else raw)
                 if not isinstance(pending, dict) or pending.get('conversation') != conversation:
                     continue
+                if (
+                    kind == "operation"
+                    and pending.get("schema") == "henu.confirmation-receipt.v1"
+                    and str(pending.get("command") or "").startswith("library ")
+                ):
+                    receipt = pending
+                    continue
                 check = validate_pending_operation(pending, token=str(pending.get('token') or ''),
                     storage_key=identity, canonical_command=str(pending.get('command') or ''), query_id=ctx.query_id)
                 if check.ok:
+                    if is_group and private_only_request(
+                        'henu_cli', {'command': str(pending.get('command') or '')}, 'group'
+                    ):
+                        await self.reply(ctx, '个人账号及预约操作只能在私聊中重新发起并确认；群内未执行此次操作。')
+                        return True
                     choices.append((kind, str(pending['token'])))
         except Exception:
             await self.reply(ctx, '确认记录暂时无法读取，本次未执行；请稍后重试。')
@@ -78,6 +92,14 @@ class ConfirmationShortcut:
             choices = [item for item in choices if item[0] == 'operation']
         elif text in {'确认绑定', '确认雨课堂绑定'}:
             choices = [item for item in choices if item[0] == 'binding']
+        if not choices and receipt is not None and text in {"确认", "确认操作"}:
+            from components.cli_tools.henu_cli_safe import HenuCliSafe
+
+            tool = HenuCliSafe()
+            tool.plugin = plugin
+            result = await tool.operation_status(storage_key, conversation)
+            await self.reply(ctx, result["reply_text"])
+            return True
         if not choices:
             await self.reply(ctx, '当前聊天没有有效的待确认操作，可能已过期或已执行，请重新发起。旧版令牌确认仍可使用。')
             return True
@@ -93,9 +115,7 @@ class ConfirmationShortcut:
             await self.reply(ctx, '上一项确认正在执行，请等待结果，不要重复确认。')
             return True
         start = asyncio.Event()
-        task = create_background_task(
-            self.listener.plugin, self.execute(ctx, sender, conversation, token, start)
-        )
+        task = asyncio.create_task(self.execute(ctx, sender, conversation, token, start))
         self.tasks[sender] = task
         try:
             await self.reply(ctx, '已收到确认，正在执行，请等待结果。')
@@ -115,6 +135,9 @@ class ConfirmationShortcut:
             session = Session(sender_id=sender, launcher_id=conversation['launcher_id'],
                               launcher_type=LauncherTypes(conversation['launcher_type']))
             result = await tool.call({'command':'confirm ' + token}, session, ctx.query_id)
+            delivery = getattr(self.listener.plugin, 'card_delivery', None)
+            if delivery is not None and isinstance(result, dict) and await delivery.reply_result(ctx, result):
+                return
             await self.reply(ctx, str(result.get('reply_text') or result.get('msg') or '操作未返回明确结果，请先查询状态。'))
         except asyncio.CancelledError:
             raise

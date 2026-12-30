@@ -23,7 +23,6 @@ from henu_plugin.confirmation import (
     conversation_context,
 )
 from henu_plugin.kit_client import kit_settings, kit_request, KitError
-from henu_plugin.background import create_background_task
 
 COMMANDS = {
     "绑定kit": "start",
@@ -305,6 +304,30 @@ class KitBindingCoordinator:
         async with lock:
             try:
                 source_id, source_time = await self._source_details(ctx)
+                pending = await self._read(key)
+                expired_pending = pending and pending.get("expires_at", 0) <= time.time()
+                if expired_pending:
+                    pending = None
+                # Plain confirmation belongs to KIT only while KIT has a
+                # pending operation. Rain/account confirmations do not carry
+                # the KIT adapter's provenance metadata.
+                if confirming and text == "确认" and not pending:
+                    if self._quote_present(ctx, source_id):
+                        await self._stop_reply(
+                            ctx, "引用的绑定操作已失效，请重新发起。"
+                        )
+                        return True
+                    if await self._has_active_pending_for_sender(sender, conversation):
+                        await self._stop_reply(
+                            ctx,
+                            "另一个 HENU Bot 中仍有待确认操作，请回到原私聊处理。",
+                        )
+                        return True
+                    if source_id and await self._used_source(key, sender, source_id):
+                        ctx.prevent_default()
+                        ctx.prevent_postorder()
+                        return True
+                    return False
                 if not self._valid_c2c_provenance(
                     ctx, sender, source_id, source_time
                 ):
@@ -312,11 +335,8 @@ class KitBindingCoordinator:
                         ctx, "无法验证 QQ 消息来源，本次未执行，请在官方 QQ 私聊重新发送。"
                     )
                     return True
-                pending = await self._read(key)
-                if pending and pending.get("expires_at", 0) <= time.time():
-                    if not confirming:
-                        await self.listener.plugin.set_plugin_storage(key, b"")
-                    pending = None
+                if expired_pending and not confirming:
+                    await self.listener.plugin.set_plugin_storage(key, b"")
                 if confirming and pending and pending.get("terminal") is True:
                     await self._stop_reply(
                         ctx,
@@ -330,23 +350,6 @@ class KitBindingCoordinator:
                                 ctx, "引用的绑定操作已失效，请重新发起。"
                             )
                             return True
-                        if text == "确认":
-                            if await self._has_active_pending_for_sender(
-                                sender, conversation
-                            ):
-                                await self._stop_reply(
-                                    ctx,
-                                    "另一个 HENU Bot 中仍有待确认操作，请回到原私聊处理。",
-                                )
-                                return True
-                            if (
-                                source_id
-                                and await self._used_source(key, sender, source_id)
-                            ):
-                                ctx.prevent_default()
-                                ctx.prevent_postorder()
-                                return True
-                            return False
                         await self._stop_reply(
                             ctx, "没有有效的 HENU KIT 待确认操作，请重新发起。"
                         )
@@ -566,9 +569,8 @@ class KitBindingCoordinator:
                 previous = self.watchers.get(key)
                 if previous and not previous.done():
                     previous.cancel()
-                self.watchers[key] = create_background_task(
-                    self.listener.plugin,
-                    self._watch(ctx, settings, sender, key, request_id),
+                self.watchers[key] = asyncio.create_task(
+                    self._watch(ctx, settings, sender, key, request_id)
                 )
             except UsedSourceLedgerFull:
                 await self._stop_reply(
@@ -922,36 +924,6 @@ class KitBindingCoordinator:
         return metadata
 
     @staticmethod
-    def _original_message_chain(ctx):
-        """Normal content filters may remove Source; retain the same event's chain."""
-        current = getattr(ctx.event, "message_chain", None)
-        event = getattr(ctx.event, "message_event", None)
-        original = event.get("message_chain") if isinstance(event, dict) else getattr(event, "message_chain", None)
-        def sources(chain):
-            parts = getattr(chain, "root", chain)
-            if not isinstance(parts, (list, tuple)):
-                return []
-            result = []
-            for part in parts:
-                kind = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
-                if kind == "Source":
-                    identity = part.get("id") if isinstance(part, dict) else getattr(part, "id", None)
-                    stamp = part.get("time", part.get("timestamp")) if isinstance(part, dict) else getattr(part, "time", None)
-                    if isinstance(stamp, datetime.datetime):
-                        stamp = stamp.timestamp()
-                    result.append((str(identity), stamp))
-            return result
-
-        if original is None:
-            return [] if len(sources(current)) > 1 else current
-        raw_sources, current_sources = sources(original), sources(current)
-        if len(raw_sources) > 1 or len(current_sources) > 1:
-            return []
-        if current_sources and current_sources != raw_sources:
-            return []  # Conflicting evidence is never replaced by a fallback.
-        return original if raw_sources else current
-
-    @staticmethod
     def _exact_quoted_confirmation(ctx, source_id):
         chain = KitBindingCoordinator._original_message_chain(ctx)
         components = getattr(chain, "root", chain)
@@ -1089,3 +1061,34 @@ class KitBindingCoordinator:
         ctx.prevent_default()
         ctx.prevent_postorder()
         await self._reply(ctx, text)
+
+
+    @staticmethod
+    def _original_message_chain(ctx):
+        """Normal content filters may remove Source; retain the same event's chain."""
+        current = getattr(ctx.event, "message_chain", None)
+        event = getattr(ctx.event, "message_event", None)
+        original = event.get("message_chain") if isinstance(event, dict) else getattr(event, "message_chain", None)
+        def sources(chain):
+            parts = getattr(chain, "root", chain)
+            if not isinstance(parts, (list, tuple)):
+                return []
+            result = []
+            for part in parts:
+                kind = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
+                if kind == "Source":
+                    identity = part.get("id") if isinstance(part, dict) else getattr(part, "id", None)
+                    stamp = part.get("time", part.get("timestamp")) if isinstance(part, dict) else getattr(part, "time", None)
+                    if isinstance(stamp, datetime.datetime):
+                        stamp = stamp.timestamp()
+                    result.append((str(identity), stamp))
+            return result
+
+        if original is None:
+            return [] if len(sources(current)) > 1 else current
+        raw_sources, current_sources = sources(original), sources(current)
+        if len(raw_sources) > 1 or len(current_sources) > 1:
+            return []
+        if current_sources and current_sources != raw_sources:
+            return []  # Conflicting evidence is never replaced by a fallback.
+        return original if raw_sources else current
