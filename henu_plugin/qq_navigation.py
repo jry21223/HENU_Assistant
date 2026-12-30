@@ -102,6 +102,9 @@ async def handle_navigation(plugin, ctx, *, listener=None, defer_binding=False) 
         return await handle_menu_query(plugin, ctx)
     guide = GUIDES.get(text)
     if guide is None:
+        from henu_plugin.course_exam_overview import handle_course_exam_overview
+        if await handle_course_exam_overview(plugin, ctx, text):
+            return True
         return False
     if getattr(ctx, 'is_prevent_postorder', False):
         return True
